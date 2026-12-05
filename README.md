@@ -1,1 +1,174 @@
 # guix-progress
+
+A Guix extension for tracking derivation build progress.
+
+```sh
+guix progress -- build hello       # Run a normal Guix command and record its work.
+guix progress                      # Watch progress in a separate terminal.
+```
+
+![tui](./images/tui.png)
+
+## Install as a channel
+
+Add this entry to your channels, alongside the Guix channel:
+
+```scheme
+(cons (channel
+       (name 'guix-progress)
+       (url "https://github.com/Idorobots/guix-progress")
+       (branch "main"))
+      %default-channels)
+```
+
+Run `guix pull` after the implementation has been committed and published. The
+`.guix-channel` file selects `modules/`; channel installation compiles the Scheme
+modules and discovers `(guix extensions progress)`. No package installation or
+daemon modification is required. Pin the channel commit for reproducible use.
+
+## Commands
+
+Use `--` to separate progress options from the underlying Guix command:
+
+```sh
+guix progress -- build PACKAGE
+guix progress -- package -m manifest.scm
+guix progress -- system image --system=armhf-linux configuration.scm
+guix progress --record-only -- build PACKAGE
+```
+
+The wrapper preserves the command's stdout, diagnostics, arguments and exit
+status. Session announcements go to stderr; `--record-only` suppresses those
+announcements. The wrapper records activity while keeping the original command's
+terminal available; the no-argument invocation owns the full-screen display.
+Closing the viewer does not cancel the build. Interrupting the wrapped command
+retains its interruption status.
+
+### Time-machine
+
+Prefer running progress inside the selected Guix:
+
+```sh
+guix time-machine -C channels.scm -- progress -- build hello
+```
+
+The reverse nesting is also supported:
+
+```sh
+guix progress -- time-machine -C channels.scm -- build hello
+```
+
+In that form progress inserts a recording invocation after time-machine's `--`
+and resumes the same session through its process replacement. The extension
+must be discoverable in the selected Guix environment too.
+
+### Viewer options
+
+```sh
+guix progress --once                 # Plain-text snapshot; also the non-TTY default.
+guix progress --session=12345        # Initially select a session ID/prefix.
+guix progress --refresh=1            # Refresh once per second.
+guix progress --state-directory=DIR  # Alternate storage, for either mode.
+```
+
+| Key | Action |
+|---|---|
+| `q`, `F10`, `Ctrl-C` | Close the viewer |
+| `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
+| `Tab` | Next recorded session |
+| `j` / `k`, up / down | Select a derivation |
+| Page up / down | Move by a screen |
+| Left / right | Collapse / expand the selected tree node |
+| `/`, then text | Filter names, hashes or states; Enter/Escape finishes editing |
+| `t` | Toggle dependency tree / flat list |
+| `s` | Toggle state-priority / name sorting |
+| `a` | Show / hide recorded cached roots |
+| Enter | Show / hide selected derivation details |
+
+The default session is the newest live session, or the newest recorded session
+when none is running.
+
+## What the numbers mean
+
+- **Known builds** are unique derivation identities in plans reported by this
+  client, including sources, profile hooks and grafts when they require builds.
+- **Running**, **succeeded** and **failed** follow daemon lifecycle events.
+  Failed events are explicitly distinguished from Guix's combined completed list.
+- **Reused** means previously pending outputs became valid without a build event
+  for this client, for example because another client realized them.
+- **Stopped** combines blocked dependents and cancelled work after a failed or
+  interrupted command.
+- **Substitutes** are store items, including cached source archives. They are
+  counted separately from derivation builds.
+- **Cached** roots are retained when the request exposes them. Guix may filter
+  already-valid requests before notification; this is not an inventory of every
+  cached package or its historical build dependencies.
+- Dependencies are a DAG. Repeated tree edges are marked **[shared]**; counts and
+  the flat list still include each work identity only once.
+- The system column is the **build machine** from the derivation/event. An
+  x86_64 build may be cross-compiling ARM output.
+- Compile percentages, when available, describe the current build phase.
+
+Plans can grow: configuration evaluation and grafting can submit new batches.
+There is deliberately no promise that an initial total describes all future
+work, or that package counts estimate remaining wall-clock time.
+
+When a command replaces the main Guix process with an arbitrary program, the
+recording marks the build session **handed-off**. When Guix instead forks and
+waits for the program (as `guix shell` does here), the final command exit status
+is retained. A vanished recording process is shown as **lost** rather than
+being reported as a successful build.
+
+## Storage and implementation
+
+Sessions live in `$XDG_STATE_HOME/guix-progress`, defaulting to
+`~/.local/state/guix-progress`. Override this with
+`GUIX_PROGRESS_STATE_DIRECTORY` or `--state-directory=DIR`.
+
+Each session has a private directory containing:
+
+- `snapshot.scm`: a versioned data-only S-expression, replaced atomically;
+- `events.scm`: an append-only, flushed lifecycle/plan journal.
+
+Snapshots are throttled during activity and flushed at plan and completion
+boundaries. Viewers can reconnect without replaying logs; completed sessions
+remain available until you remove their directories. The viewer reads these
+files and does not initiate builds or substitute queries.
+
+The process-local adapter instruments Guix's existing `build-notifier`,
+`derivation-build-plan` and status-reporting helpers. It observes the plan the
+command already computes, so normal commands do not make a second substitute
+query. API-boundary build handlers and a fallback status reporter cover direct
+store use without a command notifier, including calls inside a script loader.
+Original bindings are restored when the command unwinds. Exec adapters
+preserve session handoffs and do not mistake forked helpers for the main client.
+
+This is client-side instrumentation, not a global daemon dashboard: commands
+started without progress are not listed. Standard build/package/system helpers
+are covered; a custom extension that replaces both notification and status
+machinery needs an adapter. Nested independent Guix processes are not
+automatically instrumented. The adapter uses some private Guix helpers and has
+been tested against **Guix 1.5.0, revision
+`2bc642182e5e7914c1ea4deb696b8e3566b12b3f`**, with Guile 3.0 on Linux.
+
+## Tests
+
+```sh
+make check        # Compile channel modules, checking unbound-variable warnings.
+make unit         # Session, event, tree, rendering and handoff tests.
+make integration  # Actual daemon builds and pseudo-terminal interaction.
+make test         # Unit + integration.
+```
+
+Integration tests require Python 3 and a reachable Guix daemon. They compile and
+run the channel modules, build tiny packages with a shared dependency, attach a
+real pseudo-terminal viewer, exercise navigation/filtering/resizing, and verify
+terminal restoration, dry runs, failures, stdout, interruption and exec/resume.
+Fresh test-only package versions make cache hits independent of prior runs.
+
+## License
+
+The original guix-progress code is licensed under the [MIT License](LICENSE).
+Guix and the GNU Hello/Which demo packages retain their upstream licenses.
+The MIT license does not replace those licenses; distributing a combined work
+with Guix must also comply with Guix's GPL requirements.
