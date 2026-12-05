@@ -9,6 +9,7 @@
   #:use-module (guix ui)
   #:use-module (guix-progress session)
   #:use-module (ice-9 match)
+  #:use-module (ice-9 threads)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-14)
   #:export (call-with-progress record-plan! record-event! reconcile!))
@@ -98,14 +99,22 @@
   (match event
     (('build-started drv _ system log-file . rest)
      (let ((old (session-node session drv)))
+       (session-reset-log! session drv)
+       (session-set-builder! session (and (pair? rest) (string->number (car rest))) drv)
        (update! drv `((name . ,(string-drop-right (store-path-package-name drv) 4))
                       (kind . build) (state . building) (system . ,system)
                       (started . ,(now)) (ended . #f) (phase . #f)
-                      (completion . #f) (log . ,log-file)
+                       (completion . #f) (log . ,log-file)
+                       (log-tail . ,(session-log-file session drv))
+                       (builder-pid . ,(and (pair? rest) (string->number (car rest))))
                       (attempts . ,(+ 1 (if old (field old 'attempts 0) 0)))))))
     (('build-succeeded drv . _)
+     (session-set-builder! session (or (field (session-node session drv) 'builder-pid) drv) #f)
+     (session-flush-logs! session)
      (update! drv `((state . succeeded) (ended . ,(now)))))
     (('build-failed drv . rest)
+     (session-set-builder! session (or (field (session-node session drv) 'builder-pid) drv) #f)
+     (session-flush-logs! session)
      (update! drv `((state . failed) (ended . ,(now))
                     (error . ,(string-join rest " ")))))
     (('substituter-started item . _)
@@ -129,7 +138,9 @@
                                  (if (eq? (car event) 'download-succeeded)
                                      (string->number size) 0)))))
          (session-save! session))))
-    (('build-log _ _)
+    (('build-log pid text)
+     (let ((id (session-builder session pid)))
+       (when id (session-append-log! session id text)))
      ;; Guix already parses Ninja/CMake fractions and GNU build phases.
      (for-each
       (lambda (build)
@@ -176,6 +187,9 @@
 
 (define (call-with-progress session thunk)
   (define replacements '())
+  (define owner (getpid))
+  (define stop-writer? #f)
+  (define writer #f)
   (define substitute-settings (make-hash-table))
   (define (replace! module-name name wrapper)
     (let* ((module (resolve-module module-name))
@@ -209,6 +223,17 @@
         (with-build-handler fallback-handler (thunk))))
   (dynamic-wind
     (lambda ()
+      ;; Publish the final burst even when no further events arrive to trip
+      ;; the save throttle. Log files are small; snapshots contain no log text.
+      (set! writer
+            (call-with-new-thread
+             (lambda ()
+               (let loop ()
+                 (unless stop-writer?
+                   (session-flush-logs! session)
+                   (session-save! session)
+                   (usleep 100000)
+                   (loop))))))
       (for-each
        (match-lambda
          ((module name)
@@ -283,11 +308,12 @@
           '(guile) name
           (lambda (original)
             (lambda (executable . args)
-              (if (not (= (getpid) (field (session-snapshot session) 'pid)))
+              (if (not (= (getpid) owner))
                   ;; A forked shell/helper is not replacing the build client.
                   (apply original executable args)
-                  (let ((resume? (and (string=? (basename executable) "guix")
-                                  (member "progress" args))))
+                   (let ((resume? (and (string=? (basename executable) "guix")
+                                   (member "progress" args))))
+                 (session-flush-logs! session)
                 (if resume?
                     (session-update! session 'stage 'handoff)
                     (session-finish! session 'handed-off #f))
@@ -302,6 +328,9 @@
                     (apply throw key error-args)))))))))
        '(execl execle execlp)))
     (lambda ()
+      (set! stop-writer? #t)
+      (when writer (join-thread writer))
+      (session-flush-logs! session)
       (with-status-report (lambda (event old new)
                             (on-event event old new)
                             (print-build-event event old new))

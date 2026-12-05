@@ -77,6 +77,7 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
 | `Tab` | Next recorded session |
 | `j` / `k`, up / down | Select a derivation |
+| Escape | Clear the selection and follow the command's output |
 | Page up / down | Move by a screen |
 | Left / right | Collapse / expand the selected tree node |
 | `/`, then text | Filter names, hashes or states; Enter/Escape finishes editing |
@@ -87,6 +88,19 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 
 The default session is the newest live session, or the newest recorded session
 when none is running.
+
+### Live log pane
+
+The TUI starts with no derivation selected and follows the command log. Selecting
+a derivation switches the bottom pane to its state, current phase and output list,
+then an empty separator line and **up to ten recent build-log lines**, refreshed
+as new output arrives. The selection follows the derivation identity when state
+sorting changes the row order.
+
+With no derivation selected, the pane shows the **last ten lines of the wrapped
+command's combined stdout/stderr**, including output from child processes.
+Press Escape to switch to that view; selecting a row switches back to its build
+log. Commands with no derivations show command output automatically.
 
 ## What the numbers mean
 
@@ -129,6 +143,20 @@ Each session has a private directory containing:
 
 - `snapshot.scm`: a versioned data-only S-expression, replaced atomically;
 - `events.scm`: an append-only, flushed lifecycle/plan journal.
+- `logs/*.scm`: bounded per-derivation log tails, attributed by builder PID;
+- `command-log.scm`: the bounded combined command-output tail.
+
+Log previews retain at most ten recent lines plus an incomplete fragment; very
+long preview lines are bounded to 2,048 characters. They are separate from the
+snapshot, so compiler output does not cause repeated rewrites of the complete
+dependency graph. A periodic writer publishes the last burst even if the build
+then goes quiet. Full derivation logs remain in Guix's normal log directory.
+
+A small Guile helper tees the command's stdout/stderr descriptors through private
+FIFOs, forwarding original bytes to their original destinations and updating the
+preview. This also captures external child output, preserves binary stdout, and
+continues across time-machine's exec handoff. Its temporary FIFOs are removed
+when their writers close.
 
 Snapshots are throttled during activity and flushed at plan and completion
 boundaries. Viewers can reconnect without replaying logs; completed sessions
@@ -164,6 +192,9 @@ Integration tests require Python 3 and a reachable Guix daemon. They compile and
 run the channel modules, build tiny packages with a shared dependency, attach a
 real pseudo-terminal viewer, exercise navigation/filtering/resizing, and verify
 terminal restoration, dry runs, failures, stdout, interruption and exec/resume.
+Log tests cover live updates, quiet builds, parallel job attribution, bounded
+tails, cleared selections, child output, split UTF-8, binary forwarding, and
+historical compressed logs.
 Fresh test-only package versions make cache hits independent of prior runs.
 
 ## License

@@ -18,6 +18,6 @@
      (unless (string-null? (get-output-string warnings))
        (error "channel module compilation produced warnings" file (get-output-string warnings)))
      (format #t "Compiled ~a~%" file)))
- '("guix-progress/session" "guix-progress/observe" "guix-progress/tui"
+ '("guix-progress/logs" "guix-progress/session" "guix-progress/observe" "guix-progress/tui"
    "guix/extensions/progress"))
 (unless supplied (delete-file-recursively output))

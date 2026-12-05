@@ -6,6 +6,7 @@
   #:use-module (guix-progress session)
   #:use-module (guix-progress observe)
   #:use-module (guix-progress tui)
+  #:use-module (guix-progress logs)
   #:use-module (ice-9 format)
   #:use-module (ice-9 match)
   #:use-module (srfi srfi-1)
@@ -33,7 +34,8 @@ Examples:
   guix time-machine -C channels.scm -- progress -- build hello
 
 Viewer keys: q quit, Tab session, / filter, t tree/list, s sort, a cached,
-             j/k or arrows move, left/right fold, Enter details, PgUp/PgDn.
+             j/k or arrows move, left/right fold, Escape command log,
+             Enter details, PgUp/PgDn.
 "))
 
 (define (time-machine-command command)
@@ -60,6 +62,7 @@ Viewer keys: q quit, Tab session, / filter, t tree/list, s sort, a cached,
          (record-only? (or record-only? (and same-process? (field previous 'record-only?))))
          (previous-env (getenv "GUIX_PROGRESS_SESSION"))
          (finished? #f))
+    (define owner (getpid))
     (define (finish status code)
       (unless finished?
         (set! finished? #t)
@@ -85,7 +88,8 @@ Viewer keys: q quit, Tab session, / filter, t tree/list, s sort, a cached,
                    (set! previous (cons (cons signal old) previous))
                    (sigaction signal
                               (lambda (_)
-                                (finish 'interrupted (+ 128 signal))
+                                 (when (= (getpid) owner)
+                                   (finish 'interrupted (+ 128 signal)))
                                 (sigaction signal (car old) (cdr old))
                                 (kill (getpid) signal))))))
              (list SIGINT SIGTERM)))
@@ -106,10 +110,14 @@ Viewer keys: q quit, Tab session, / filter, t tree/list, s sort, a cached,
       (lambda ()
         (call-with-values
             (lambda ()
-              (with-signals
+              (call-with-command-log
+               (field (session-snapshot session) 'command-log
+                      (string-append (session-directory session) "/command-log.scm"))
                (lambda ()
-                 (call-with-progress session
-                   (lambda () (apply run-guix (time-machine-command command)))))))
+                 (with-signals
+                  (lambda ()
+                    (call-with-progress session
+                      (lambda () (apply run-guix (time-machine-command command)))))))))
           (lambda results
             (finish 'succeeded 0)
             (if previous-env (setenv "GUIX_PROGRESS_SESSION" previous-env)

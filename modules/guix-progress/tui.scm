@@ -4,11 +4,13 @@
 (define-module (guix-progress tui)
   #:use-module (guix build syscalls)
   #:use-module (guix-progress session)
+  #:use-module (guix-progress logs)
+  #:use-module ((guix store) #:select (derivation-log-file))
   #:use-module (ice-9 format)
   #:use-module (ice-9 match)
   #:use-module (ice-9 rdelim)
   #:use-module (srfi srfi-1)
-  #:export (derivation-rows render-dashboard run-viewer clean-text))
+  #:export (derivation-rows render-dashboard run-viewer clean-text selected-log-lines))
 
 (define (clean-text text)
   ;; Never interpret escape sequences from commands, errors or store names.
@@ -124,16 +126,47 @@
                              (string->number (cadr parts)) available))))))))))
       "Memory unavailable"))
 
+(define (selected-node rows selected)
+  (and (integer? selected) (<= 0 selected) (< selected (length rows))
+       (field (list-ref rows selected) 'node)))
+
+(define (selected-log-lines snapshot node)
+  (if node
+      (let ((tail (field node 'log-tail)))
+        (if (and tail (file-exists? tail))
+            (tail-lines (read-tail tail))
+            (read-build-tail
+             (or (let ((file (field node 'log)))
+                   (and file (not (string-null? file)) file))
+                 (and (string-suffix? ".drv" (field node 'id ""))
+                      (derivation-log-file (field node 'id)))))))
+      (tail-lines (read-tail (field snapshot 'command-log)))))
+
+(define (dashboard-layout height details? logs chosen)
+  ;; Reserve the available log tail first.  Shrink the tree and its summary,
+  ;; then optional identity details, rather than taking rows from the log.
+  (let* ((log-count (min 10 (max 1 (length logs))))
+         (separator (if chosen 1 0))
+         (details (if (and chosen details?)
+                      (min 2 (max 1 (- height log-count separator 3))) 0))
+         ;; The pane heading and footer each use one row.  Prefer one tree row
+         ;; over summary/identity rows; at minimum height the log can fill it.
+         (main-height (max 0 (- height log-count details separator 2)))
+         (header-count (min 8 (max 0 (- main-height 1))))
+         (capacity (- main-height header-count)))
+    (list details log-count capacity header-count)))
+
 (define* (render-full-dashboard snapshot sessions rows #:key (width 100) (height 30)
-                           (selected 0) (offset 0) (filter "") (tree? #t)
-                           (editing? #f) (details? #t))
+                           (selected #f) (offset 0) (filter "") (tree? #t)
+                           (editing? #f) (details? #t) (logs '()))
   "Return (STYLE . TEXT) lines.  Rendering is separate from terminal effects."
   (let* ((nodes (field snapshot 'nodes '()))
          (builds (work-counts nodes)) (downloads (work-counts nodes 'substitution))
          (active (count (lambda (session) (eq? (effective-status session) 'running)) sessions))
-         (chosen (and (< selected (length rows)) (field (list-ref rows selected) 'node)))
-         (footer-lines (if details? 5 1))
-         (capacity (max 1 (- height 8 footer-lines)))
+         (chosen (selected-node rows selected))
+         (layout (dashboard-layout height details? logs chosen))
+         (detail-count (car layout)) (log-count (cadr layout)) (capacity (caddr layout))
+         (header-count (list-ref layout 3))
          (visible (take (drop rows (min offset (length rows)))
                         (min capacity (max 0 (- (length rows) offset)))))
          (lines
@@ -168,6 +201,7 @@
                                  (if (null? rows) 0 (+ 1 offset))
                                  (+ offset (length visible)) (length rows)))
            (cons 'columns " STATE         BUILD SYSTEM     TIME    PHASE          DERIVATION"))))
+    (set! lines (take lines header-count))
     (for-each
      (lambda (row index)
        (let* ((node (field row 'node))
@@ -178,7 +212,7 @@
          (set! lines
                (append lines
                        (list
-                        (cons (if (= (+ offset index) selected) 'selected
+                         (cons (if (and selected (= (+ offset index) selected)) 'selected
                                   (field node 'state))
                               (format #f " ~a ~a ~a ~a ~a~a~a"
                                       (fit (field node 'state) 13)
@@ -188,24 +222,41 @@
                                       tree-prefix (field node 'name)
                                       (if (field row 'shared?) " [shared]" ""))))))))
      visible (iota (length visible)))
-    (when (null? visible)
+    (when (and (null? visible) (> capacity 0))
       (set! lines (append lines (list (cons 'normal " No matching derivations (cached prerequisites are pruned).")))))
-    (when details?
+    ;; Anchor the detail/log pane at the bottom, separating outputs from logs.
+    (set! lines (take (append lines (make-list height (cons 'normal "")))
+                      (+ header-count capacity)))
+    (set! lines
+          (append lines
+                  (list
+                   (cons (if (and chosen (field chosen 'error)) 'failed 'columns)
+                         (if chosen
+                             (format #f " SELECTED DERIVATION   State: ~a   Phase: ~a~a"
+                                     (field chosen 'state) (or (field chosen 'phase) "-")
+                                     (if (field chosen 'error)
+                                         (string-append "  " (field chosen 'error)) ""))
+                             (format #f " COMMAND LOG (latest ~a lines)" log-count))))))
+    (when (> detail-count 0)
       (set! lines
-            (append (take (append lines (make-list height (cons 'normal "")))
-                          (max 9 (- height 5)))
-                    (list
-                     (cons 'columns " SELECTED DERIVATION")
-                     (cons 'normal (string-append " " (if chosen (field chosen 'id) "-")))
-                     (cons 'normal (format #f " Outputs: ~a" (if chosen (string-join (field chosen 'outputs '()) " ") "-")))
-                     (cons (if (and chosen (field chosen 'error)) 'failed 'normal)
-                           (format #f " ~a" (if chosen (or (field chosen 'error) (field chosen 'log) "") "")))))))
+            (append lines
+                    (if (= detail-count 2)
+                        (list (cons 'normal (string-append " " (field chosen 'id))))
+                        '())
+                    (list (cons 'normal (format #f " Outputs: ~a" (string-join (field chosen 'outputs '()) " ")))))))
+    (set! lines
+          (append lines
+                  (if chosen (list (cons 'normal "")) '())
+                  (if (null? logs)
+                      (list (cons 'normal (if chosen " No build output available yet." " No command output available yet.")))
+                      (map (lambda (line) (cons 'log (string-append " " line)))
+                           (take-right logs (min log-count (length logs)))))))
     (append lines
-            (list (cons 'footer " q Quit  Tab Session  / Filter  t Tree  s Sort  a Cached  Enter Details  j/k Move  <-/-> Fold")))))
+            (list (cons 'footer " q Quit  Tab Session  / Filter  Esc Command log  t Tree  s Sort  a Cached  Enter Info  Arrows Move/Fold")))))
 
 (define* (render-dashboard snapshot sessions rows #:key (width 100) (height 30)
-                           (selected 0) (offset 0) (filter "") (tree? #t)
-                           (editing? #f) (details? #t))
+                           (selected #f) (offset 0) (filter "") (tree? #t)
+                           (editing? #f) (details? #t) (logs '()))
   (if (or (< width 60) (< height 14))
       (take (list (cons 'title " GUIX PROGRESS")
                   (cons 'normal " Resize the terminal to at least 60 columns by 14 rows.")
@@ -213,7 +264,7 @@
             (min 3 (max 1 height)))
       (render-full-dashboard snapshot sessions rows #:width width #:height height
                              #:selected selected #:offset offset #:filter filter
-                             #:tree? tree? #:editing? editing? #:details? details?)))
+                             #:tree? tree? #:editing? editing? #:details? details? #:logs logs)))
 
 (define (style-code style)
   (case style
@@ -306,28 +357,38 @@
       (let* ((sessions (read-sessions root)) (snapshot (pick sessions session-id))
              (rows (derivation-rows snapshot)))
         (for-each (lambda (line) (display (clean-text (cdr line))) (newline))
-                  (render-dashboard snapshot sessions rows #:height (+ 14 (length rows)) #:details? #f)))
+                  (render-dashboard snapshot sessions rows #:height (+ 24 (length rows))
+                                    #:selected #f #:details? #f
+                                    #:logs (selected-log-lines snapshot #f))))
       (call-with-terminal
        (current-input-port) (current-output-port)
        (lambda (stop?)
-         (let loop ((id session-id) (selected 0) (offset 0) (filter "")
+         (let loop ((id session-id) (selected #f) (offset 0) (filter "")
                     (editing? #f) (tree? #t) (cached? #f) (sort-name? #f)
                     (collapsed '()) (details? #t))
            (let* ((sessions (read-sessions root)) (snapshot (pick sessions id))
                   (id (and snapshot (field snapshot 'id)))
                   (rows (derivation-rows snapshot #:tree? tree? #:cached? cached?
                                          #:filter filter #:collapsed collapsed #:sort-name? sort-name?))
-                  (selected (max 0 (min selected (- (length rows) 1))))
+                  ;; Preserve the chosen derivation when state sorting changes.
+                  (selected (cond ((null? rows) #f)
+                                  ((string? selected)
+                                   (list-index (lambda (row) (string=? selected (field (field row 'node) 'id))) rows))
+                                  ((integer? selected) (max 0 (min selected (- (length rows) 1))))
+                                  (else #f)))
+                  (chosen (selected-node rows selected))
+                  (logs (selected-log-lines snapshot chosen))
                   (height (max 1 (terminal-rows))) (width (terminal-columns))
-                  (capacity (max 1 (- height 8 (if details? 5 1))))
-                  (offset (max 0 (min offset selected)))
-                  (offset (if (>= selected (+ offset capacity)) (+ 1 (- selected capacity)) offset)))
+                  ;; Navigation still moves one row when the log fills the screen.
+                  (capacity (max 1 (caddr (dashboard-layout height details? logs chosen))))
+                  (offset (max 0 (min offset (or selected offset))))
+                  (offset (if (and selected (>= selected (+ offset capacity))) (+ 1 (- selected capacity)) offset)))
              (draw (render-dashboard snapshot sessions rows #:width width #:height height
                                      #:selected selected #:offset offset #:filter filter
-                                     #:tree? tree? #:editing? editing? #:details? details?)
+                                     #:tree? tree? #:editing? editing? #:details? details? #:logs logs)
                    (current-output-port) width)
              (let* ((key (read-key (current-input-port) refresh))
-                    (node (and (pair? rows) (field (list-ref rows selected) 'node)))
+                    (node (selected-node rows selected))
                     (node-id (and node (field node 'id))))
                (cond
                 ((or (stop?) (and (not editing?) (member key '("q" "Q" "\x1b[21~")))) #t)
@@ -338,18 +399,19 @@
                    (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
                   ((and key (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
                    (set! filter (string-append filter key))))
-                 (loop id 0 0 filter editing? tree? cached? sort-name? collapsed details?))
+                 (loop id (and selected 0) 0 filter editing? tree? cached? sort-name? collapsed details?))
                 (else
                  (cond
-                  ((member key '("j" "\x1b[B")) (set! selected (+ selected 1)))
-                  ((member key '("k" "\x1b[A")) (set! selected (max 0 (- selected 1))))
-                  ((equal? key "\x1b[6~") (set! selected (+ selected capacity)))
-                  ((equal? key "\x1b[5~") (set! selected (max 0 (- selected capacity))))
+                  ((member key '("j" "\x1b[B")) (set! selected (if selected (+ selected 1) 0)))
+                  ((member key '("k" "\x1b[A")) (set! selected (max 0 (- (or selected 1) 1))))
+                  ((equal? key "\x1b[6~") (set! selected (+ (or selected 0) capacity)))
+                  ((equal? key "\x1b[5~") (set! selected (max 0 (- (or selected 0) capacity))))
+                  ((equal? key "\x1b") (set! selected #f))
                   ((equal? key "\t")
                    (let ((index (or (list-index (lambda (session) (equal? id (field session 'id))) sessions) 0)))
                      (when (pair? sessions)
                        (set! id (field (list-ref sessions (modulo (+ index 1) (length sessions))) 'id)))
-                     (set! selected 0) (set! offset 0)))
+                     (set! selected #f) (set! offset 0)))
                   ((equal? key "/") (set! editing? #t))
                   ((equal? key "t") (set! tree? (not tree?)))
                   ((equal? key "a") (set! cached? (not cached?)))
@@ -357,4 +419,8 @@
                   ((member key '("\r" "\n")) (set! details? (not details?)))
                   ((and node-id (equal? key "\x1b[D")) (set! collapsed (cons node-id collapsed)))
                   ((and node-id (equal? key "\x1b[C")) (set! collapsed (delete node-id collapsed))))
-                 (loop id selected offset filter editing? tree? cached? sort-name? collapsed details?))))))))))
+                 (loop id
+                       (if (and (integer? selected) (pair? rows))
+                           (field (field (list-ref rows (min selected (- (length rows) 1))) 'node) 'id)
+                           selected)
+                       offset filter editing? tree? cached? sort-name? collapsed details?))))))))))

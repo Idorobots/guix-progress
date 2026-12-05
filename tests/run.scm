@@ -2,11 +2,13 @@
              (guix-progress session)
              (guix-progress observe)
              (guix-progress tui)
+             (guix-progress logs)
              (guix status)
              (guix build utils)
              ((guix build syscalls) #:select (mkdtemp!))
              (ice-9 format)
              (srfi srfi-1)
+             (srfi srfi-11)
              (srfi srfi-64))
 
 (define root (mkdtemp! (string-copy "/tmp/guix-progress-unit-XXXXXX")))
@@ -67,6 +69,81 @@
 (test-equal "terminal controls are neutralized" "a [31mb c"
   (clean-text "a\x1b[31mb\nc"))
 
+(define log-text
+  (string-concatenate (map (lambda (n) (format #f "test-log-~2,'0d\n" n)) (iota 20))))
+(define log-state (tail-feed '() log-text))
+(test-equal "log tail retains the most recent ten lines"
+  (map (lambda (n) (format #f "test-log-~2,'0d" n)) (iota 10 10))
+  (tail-lines log-state))
+(test-equal "partial writes extend one line instead of adding rows" '("hello world")
+  (tail-lines (tail-feed (tail-feed '() "hello ") "world")))
+(test-equal "CRLF split across writes is one line break" '("one" "two")
+  (tail-lines (tail-feed (tail-feed '() "one\r") "\ntwo\n")))
+(test-equal "real empty lines remain visible" '("one" "" "two")
+  (tail-lines (tail-feed '() "one\n\ntwo\n")))
+(test-assert "unbounded lines have bounded previews"
+  (<= (string-length (car (tail-lines (tail-feed '() (make-string 100000 #\a))))) 2048))
+(let-values (((prefix suffix) ((@@ (guix-progress logs) decode-chunk) #vu8(226 130) #vu8())))
+  (test-equal "split UTF-8 is held until complete" "" prefix)
+  (let-values (((text rest) ((@@ (guix-progress logs) decode-chunk) #vu8(172) suffix)))
+    (test-equal "split UTF-8 decodes without corruption" "€" text)))
+(define log-screen
+  (render-dashboard graph '() rows #:height 40 #:selected 0 #:logs (tail-lines log-state)))
+(test-equal "bottom pane displays at most ten log lines" 10
+  (count (lambda (line) (eq? (car line) 'log)) log-screen))
+(let ((output-row (list-index (lambda (line) (string-prefix? " Outputs:" (cdr line))) log-screen)))
+  (test-equal "one blank line separates outputs from the build log" '(normal . "")
+    (list-ref log-screen (+ 1 output-row)))
+  (test-equal "build log follows the blank separator" (+ 2 output-row)
+    (list-index (lambda (line) (eq? (car line) 'log)) log-screen)))
+(test-equal "selected derivation has only one pane heading" 1
+  (count (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION")) log-screen))
+(test-assert "selected log has no separate build-log heading"
+  (not (any (lambda (line) (string-contains (cdr line) "BUILD LOG")) log-screen)))
+(test-assert "cleared selection displays command output"
+  (any (lambda (line) (string-contains (cdr line) "COMMAND LOG"))
+       (render-dashboard graph '() rows #:selected #f #:logs '("command line"))))
+(test-equal "no row stays highlighted after clearing selection" 0
+  (count (lambda (line) (eq? (car line) 'selected))
+         (render-dashboard graph '() rows #:selected #f)))
+(let ((screen (render-dashboard graph '() rows #:logs '("command line"))))
+  (test-assert "dashboard defaults to the command log with no derivation selected"
+    (and (any (lambda (line) (string-contains (cdr line) "COMMAND LOG")) screen)
+         (not (any (lambda (line) (eq? (car line) 'selected)) screen)))))
+(define busy-graph
+  `((nodes . ,(map (lambda (n) (node (format #f "job-~a" n) '())) (iota 40)))))
+(define busy-rows (derivation-rows busy-graph))
+(define (visible-derivations screen)
+  (count (lambda (line) (memq (car line) '(selected pending))) screen))
+(for-each
+ (lambda (height)
+   (let ((screen (render-dashboard busy-graph '() busy-rows #:height height #:selected 0
+                                   #:logs (tail-lines log-state)))
+         (command-screen (render-dashboard busy-graph '() busy-rows #:height height
+                                           #:selected #f #:logs (tail-lines log-state))))
+     (test-equal (format #f "all ten build log lines take priority at height ~a" height)
+       10 (count (lambda (line) (eq? (car line) 'log)) screen))
+     (test-equal (format #f "all ten command log lines take priority at height ~a" height)
+       10 (count (lambda (line) (eq? (car line) 'log)) command-screen))
+     (test-assert (format #f "log and derivation panes fit height ~a" height)
+       (and (= height (length screen)) (= height (length command-screen))
+            (or (= height 14) (> (visible-derivations screen) 0))
+            (> (visible-derivations command-screen) 0)))))
+ '(14 15 18 24 30))
+(let* ((logs (tail-lines log-state))
+       (full (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs logs))
+       (short (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs (take logs 3))))
+  (test-equal "fewer available log lines return rows to the derivation list" 7
+    (- (visible-derivations short) (visible-derivations full)))
+  (test-equal "only available log lines are rendered" 3
+    (count (lambda (line) (eq? (car line) 'log)) short)))
+(let ((screen (render-dashboard graph '() rows #:height 14 #:selected 0 #:details? #f
+                                #:logs (tail-lines log-state))))
+  (test-assert "hiding details retains the selected derivation heading"
+    (any (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION")) screen))
+  (test-equal "hiding details retains all ten log lines" 10
+    (count (lambda (line) (eq? (car line) 'log)) screen)))
+
 (session-update-node! session "same-hash" (node "same-hash" '()))
 (session-update-node! session "same-hash" '((phase . build)))
 (test-equal "repeated nodes do not inflate counts" 1
@@ -90,6 +167,17 @@
 (define compiling (compute-status fraction checking))
 (record-event! session fraction checking compiling)
 (test-equal "Ninja fractions are captured" 75.0 (field (session-node session drv) 'completion))
+(define other-drv "/gnu/store/11111111111111111111111111111111-other.drv")
+(define other-start `(build-started ,other-drv "-" "armhf-linux" "/tmp/other.log" "43"))
+(define parallel (compute-status other-start compiling))
+(record-event! session other-start compiling parallel)
+(record-event! session '(build-log 43 "other job output\n") parallel parallel)
+(record-event! session '(build-log 42 "selected job output\n") parallel parallel)
+(session-flush-logs! session)
+(test-assert "parallel builder output is attributed by PID"
+  (member "selected job output" (tail-lines (read-tail (session-log-file session drv)))))
+(test-equal "parallel jobs do not mix their log tails" '("other job output")
+  (tail-lines (read-tail (session-log-file session other-drv))))
 (define failure `(build-failed ,drv "-" "1" "test failure"))
 (record-event! session failure compiling (compute-status failure compiling))
 (test-equal "failures are not counted as successes" 'failed

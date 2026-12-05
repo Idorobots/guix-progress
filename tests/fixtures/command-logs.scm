@@ -1,0 +1,10 @@
+;;; Command output without derivations, including an external child process.
+(use-modules (ice-9 format))
+(do ((i 0 (+ i 1))) ((= i 12))
+  (format #t "command-out-~2,'0d~%" i))
+(force-output)
+(display "command-error-line\n" (current-error-port))
+(force-output (current-error-port))
+(sleep 6)
+(system* "/bin/sh" "-c" "printf 'command-child-live-update\\n'")
+(sleep 2)

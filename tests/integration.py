@@ -7,6 +7,7 @@ Only the tiny test packages are built; a fresh version avoids cache-dependent te
 
 import errno
 import fcntl
+import gzip
 import os
 from pathlib import Path
 import pty
@@ -149,10 +150,13 @@ class Integration(unittest.TestCase):
 
             snapshot = self.wait_for(running)
             viewer, master, slave, original = self.open_tui()
-            screen = self.read_until(viewer, master, b"progress-test-root")
+            screen = self.read_until(viewer, master, b"q Quit")
             self.assertIn(b"\x1b[?1049h", screen)
-            self.assertIn(b"\x1b[30;42m", screen)  # Selected row.
+            self.assertNotIn(b"\x1b[30;42m", screen)  # No selected row at startup.
+            self.assertIn(b"COMMAND LOG", screen)
             self.assertIn(b"4 known", screen)
+            os.write(master, b"j")
+            self.read_until(viewer, master, b"SELECTED DERIVATION")
 
             os.write(master, b"/progress-test-left\r")
             self.read_until(viewer, master, b"progress-test-left")
@@ -300,6 +304,124 @@ class Integration(unittest.TestCase):
         self.assertIn("(status . succeeded)", data)
         self.assertEqual(data.count("(state . succeeded)"), 3)
         self.assertEqual(self.latest().with_name("events.scm").read_text().count(" plan "), 2)
+
+    def test_13_selected_derivation_log_follows_live_output(self):
+        env = self.env | {"GUIX_PROGRESS_TEST_NONCE": uuid.uuid4().hex[:12]}
+        with tempfile.TemporaryFile() as output:
+            build = subprocess.Popen(
+                [GUIX, "progress", "--record-only", "--", "build", "--no-grafts", "--verbosity=0",
+                 "-f", "tests/fixtures/logs.scm"], cwd=ROOT, env=env,
+                stdout=output, stderr=output,
+            )
+            self.addCleanup(self.cleanup_process, build)
+
+            def initial_tail():
+                if not list(self.state.glob("*/snapshot.scm")):
+                    return None
+                snapshot = self.latest()
+                for tail in snapshot.parent.glob("logs/*.scm"):
+                    if "derivation-log-11" in tail.read_text():
+                        return snapshot
+                return None
+
+            self.wait_for(initial_tail)
+            viewer, master, slave, original = self.open_tui(rows=14)
+            initial = self.read_until(viewer, master, b"q Quit")
+            self.assertIn(b"COMMAND LOG", initial)
+            self.assertNotIn(b"SELECTED DERIVATION", initial)
+            os.write(master, b"j")
+            # Read a whole frame: on a short terminal the tenth log row comes
+            # after derivation-log-11 if the later batch has already arrived.
+            screen = self.read_until(viewer, master, b"q Quit")
+            self.assertIn(b"SELECTED DERIVATION", screen)
+            self.assertNotIn(b"BUILD LOG", screen)
+            log_lines = [line for line in screen.splitlines() if b"derivation-log-" in line]
+            self.assertEqual(len(log_lines), 10)
+            updated = b"derivation-log-live-update" in screen
+            first = 3 if updated else 2
+            for number in range(first, 12):
+                self.assertIn(f"derivation-log-{number:02}".encode(), screen)
+            self.assertNotIn(b"derivation-log-00", screen)
+            self.assertNotIn(b"derivation-log-01", screen)
+            self.assertLess(screen.index(b"Outputs:"), screen.index(f"derivation-log-{first:02}".encode()))
+            pane_rows = screen[screen.index(b"Outputs:"):].split(b"\r\r\n")
+            separator = pane_rows[1].removeprefix(b"\x1b[0m").removesuffix(b"\x1b[0m\x1b[K")
+            self.assertEqual(separator.strip(), b"")
+            self.assertIn(f"derivation-log-{first:02}".encode(), pane_rows[2])
+            if not updated:
+                self.read_until(viewer, master, b"derivation-log-live-update")
+            os.write(master, b"\x1b")
+            self.read_until(viewer, master, b"COMMAND LOG")
+            os.write(master, b"j")
+            self.read_until(viewer, master, b"SELECTED DERIVATION")
+            os.write(master, b"q")
+            self.wait_tui(viewer, master)
+            self.assertEqual(termios.tcgetattr(slave), original)
+            build.wait(timeout=30)
+            output.seek(0)
+            captured = output.read().decode()
+            self.assertEqual(build.returncode, 0, captured[-5000:])
+            self.assertNotIn("derivation-log-", captured)
+
+    def test_14_command_log_updates_without_a_derivation(self):
+        with tempfile.TemporaryFile() as output:
+            command = subprocess.Popen(
+                [GUIX, "progress", "--record-only", "--", "repl",
+                 "tests/fixtures/command-logs.scm"], cwd=ROOT, env=self.env,
+                stdout=output, stderr=output,
+            )
+            self.addCleanup(self.cleanup_process, command)
+
+            def initial_tail():
+                if not list(self.state.glob("*/snapshot.scm")):
+                    return None
+                snapshot = self.latest()
+                tail = snapshot.parent / "command-log.scm"
+                return tail.exists() and "command-error-line" in tail.read_text()
+
+            self.wait_for(initial_tail)
+            viewer, master, slave, original = self.open_tui(rows=34)
+            screen = self.read_until(viewer, master, b"command-error-line")
+            self.assertIn(b"COMMAND LOG", screen)
+            self.assertNotIn(b"command-out-00", screen)
+            self.read_until(viewer, master, b"command-child-live-update")
+            os.write(master, b"q")
+            self.wait_tui(viewer, master)
+            self.assertEqual(termios.tcgetattr(slave), original)
+            command.wait(timeout=30)
+            self.assertEqual(command.returncode, 0)
+
+    def test_15_binary_stdout_is_forwarded_unchanged(self):
+        command = subprocess.run(
+            [GUIX, "progress", "--record-only", "--", "repl", "tests/fixtures/binary-output.scm"],
+            cwd=ROOT, env=self.env, capture_output=True, timeout=30,
+        )
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(command.stdout, bytes(range(256)) + "prefix:€\n".encode())
+        tail = self.latest().parent / "command-log.scm"
+        self.assertIn("prefix:€", tail.read_text())
+
+    def test_16_historical_gzip_log_is_read_locally(self):
+        directory = self.state / "legacy-log-test"
+        directory.mkdir()
+        logfile = directory / "build.log.gz"
+        with gzip.open(logfile, "wt") as output:
+            output.write("".join(f"legacy-line-{i:02}\n" for i in range(20)))
+        (directory / "snapshot.scm").write_text(
+            '((schema . 1) (id . "legacy-log-test") (pid . 0) (status . succeeded) '
+            '(started . 9999999999) (ended . 9999999999) (command . ("build" "legacy")) '
+            '(roots . ("legacy")) (nodes . (((id . "legacy") (name . "legacy") '
+            '(kind . build) (state . succeeded) (outputs . ("/output")) '
+            f'(log . "{logfile}")))))'
+        )
+        viewer, master, slave, original = self.open_tui(rows=34)
+        self.read_until(viewer, master, b"COMMAND LOG")
+        os.write(master, b"j")
+        screen = self.read_until(viewer, master, b"legacy-line-19")
+        self.assertIn(b"legacy-line-10", screen)
+        self.assertNotIn(b"legacy-line-09", screen)
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
 
 
 if __name__ == "__main__":
