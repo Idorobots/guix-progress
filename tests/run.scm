@@ -28,6 +28,11 @@
   (effective-status (put-field (session-snapshot session) 'process-stamp "not-this-process")))
 (test-equal "sessions from a previous boot are not live" 'lost
   (effective-status (put-field (session-snapshot session) 'boot-id "previous-boot")))
+(test-equal "a live session has no inferred end" #f
+  (effective-end (session-snapshot session)))
+(test-equal "lost session time freezes at its last recorded update" 120
+  (effective-end (put-field (put-field (session-snapshot session)
+                                      'process-stamp "gone") 'updated 120)))
 (test-equal "snapshot is private" #o600
   (logand #o777 (stat:perms (stat (string-append (session-directory session) "/snapshot.scm")))))
 (test-equal "journal is private" #o600
@@ -46,6 +51,15 @@
 (test-equal "DAG retains both shared edges" 5 (length rows))
 (test-equal "shared dependency is marked once" 1
   (count (lambda (row) (field row 'shared?)) rows))
+(define shared-path '("root" "right" "shared"))
+(test-equal "selection preserves a shared occurrence instead of jumping to the first" 4
+  ((@@ (guix-progress tui) selection-index) rows shared-path))
+(test-equal "folding a selected occurrence falls back to its visible ancestor" 0
+  ((@@ (guix-progress tui) selection-index)
+   (derivation-rows graph #:collapsed '("root")) shared-path))
+(test-equal "tree/list switching retains the selected derivation" 3
+  ((@@ (guix-progress tui) selection-index)
+   (derivation-rows graph #:tree? #f) shared-path))
 (test-equal "flat view deduplicates derivations" 4
   (length (derivation-rows graph #:tree? #f)))
 (test-equal "filter retains dependency ancestors" '("root" "left")
@@ -68,6 +82,19 @@
   (length (render-dashboard graph '() rows #:width 100 #:height 24)))
 (test-equal "terminal controls are neutralized" "a [31mb c"
   (clean-text "a\x1b[31mb\nc"))
+(let* ((input (open-input-string "\x1b[<65;120;45M\x1b[<64;120;45M\x1bOB\x1b[Aq"))
+       (keys ((@@ (guix-progress tui) read-keys) input 0)))
+  (test-equal "long mouse reports and adjacent keys are consumed whole"
+    '("\x1b[<65;120;45M" "\x1b[<64;120;45M" "\x1bOB" "\x1b[A" "q")
+    (take keys 5))
+  (test-equal "wheel and alternate cursor keys decode as navigation"
+    '(down up down up)
+    (map (@@ (guix-progress tui) navigation-key) (take keys 4))))
+(let ((input (open-input-string "\x1bq")))
+  (test-equal "standalone Escape does not swallow the following command" "\x1b"
+    ((@@ (guix-progress tui) read-key) input 0))
+  (test-equal "the following command is still available" "q"
+    ((@@ (guix-progress tui) read-key) input 0)))
 
 (define log-text
   (string-concatenate (map (lambda (n) (format #f "test-log-~2,'0d\n" n)) (iota 20))))
@@ -178,6 +205,15 @@
   (member "selected job output" (tail-lines (read-tail (session-log-file session drv)))))
 (test-equal "parallel jobs do not mix their log tails" '("other job output")
   (tail-lines (read-tail (session-log-file session other-drv))))
+(let ((preview (string-append root "/empty-preview.scm"))
+      (log (string-append root "/available-build.log")))
+  (write-tail! preview '())
+  (call-with-output-file log (lambda (port) (display "available build output\n" port)))
+  (test-equal "empty previews fall back to the available build log" '("available build output")
+    (selected-log-lines #f `((id . ,drv) (log-tail . ,preview) (log . ,log))))
+  (call-with-output-file preview (lambda (port) (display "(broken" port)))
+  (test-equal "unreadable previews also fall back to the build log" '("available build output")
+    (selected-log-lines #f `((id . ,drv) (log-tail . ,preview) (log . ,log)))))
 (define failure `(build-failed ,drv "-" "1" "test failure"))
 (record-event! session failure compiling (compute-status failure compiling))
 (test-equal "failures are not counted as successes" 'failed
@@ -195,6 +231,26 @@
 (test-equal "history remains failed after process status changes" 'failed
   (effective-status (read-snapshot (session-directory session))))
 (session-close! session)
+
+(let ((recording (make-session '("cancel-test") root)))
+  (session-update-node! recording "active" '((state . building) (started . 100)))
+  (session-finish! recording 'interrupted 130)
+  (let* ((snapshot (session-snapshot recording))
+         (end (field snapshot 'ended))
+         (active (session-node recording "active")))
+    (test-equal "cancelled derivations receive the session end timestamp" end
+      (field active 'ended))
+    (test-equal "cancelled session end remains fixed on repeated finalization" end
+      (begin (session-finish! recording 'failed 1)
+             (effective-end (session-snapshot recording))))
+    (let* ((legacy (put-field snapshot 'ended 120))
+           (old-node (put-field active 'ended #f))
+           (legacy (put-field legacy 'nodes (list old-node)))
+           (screen (render-dashboard legacy (list legacy) (derivation-rows legacy))))
+      (test-assert "old cancelled derivation timers use the recorded session end"
+        (any (lambda (line) (and (eq? (car line) 'cancelled)
+                                (string-contains (cdr line) "0:20"))) screen))))
+  (session-close! recording))
 
 (test-equal "time-machine carries the recording command through exec"
   '("time-machine" "-C" "channels.scm" "--" "progress" "--" "build" "hello")

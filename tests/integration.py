@@ -11,6 +11,7 @@ import gzip
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -47,8 +48,10 @@ class Integration(unittest.TestCase):
         cls.env = os.environ.copy()
         cls.env.update(
             GUILE_LOAD_PATH=str(ROOT / "modules") + ":" + cls.env.get("GUILE_LOAD_PATH", ""),
-            GUIX_EXTENSIONS_PATH=(str(ROOT / "modules/guix/extensions") + ":" +
+            GUIX_EXTENSIONS_PATH=(str(ROOT / "tests/fixtures") + ":" +
+                                  str(ROOT / "modules/guix/extensions") + ":" +
                                   str(ROOT / "tests/fixtures/guix/extensions")),
+            GUIX_PROGRESS_TEST_MODULES=str(ROOT / "modules"),
             GUIX_PROGRESS_STATE_DIRECTORY=str(cls.state),
             GUIX_PROGRESS_TEST_NONCE=uuid.uuid4().hex[:12],
             GUIX_PROGRESS_TEST_GUIX=shutil.which(GUIX),
@@ -61,6 +64,7 @@ class Integration(unittest.TestCase):
             cwd=ROOT, env=cls.env, capture_output=True, text=True, timeout=120, check=True,
         )
         cls.env["GUILE_LOAD_COMPILED_PATH"] = compiled + ":" + cls.env.get("GUILE_LOAD_COMPILED_PATH", "")
+        cls.env["GUIX_PROGRESS_TEST_COMPILED"] = compiled
 
     @classmethod
     def tearDownClass(cls):
@@ -89,12 +93,12 @@ class Integration(unittest.TestCase):
             time.sleep(0.05)
         self.fail("timed out waiting for live state")
 
-    def open_tui(self, columns=130, rows=30):
+    def open_tui(self, columns=130, rows=30, env=None):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         original = termios.tcgetattr(slave)
         process = subprocess.Popen(
-            [GUIX, "progress"], cwd=ROOT, env=self.env,
+            [GUIX, "progress"], cwd=ROOT, env=env or self.env,
             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
         )
         self.addCleanup(self.cleanup_process, process)
@@ -119,6 +123,53 @@ class Integration(unittest.TestCase):
             if process.poll() is not None:
                 break
         self.fail(f"TUI did not produce {needle!r}: {bytes(output)[-5000:]!r}")
+
+    def read_frame(self, process, master, predicate=lambda lines: True, timeout=15):
+        """Consume complete addressed frames, retaining partial/queued frames."""
+        if not hasattr(self, "frame_buffers"):
+            self.frame_buffers = {}
+        pending = self.frame_buffers.get(master, b"")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\x1b[J" in pending:
+                frame, pending = pending.split(b"\x1b[J", 1)
+                matches = re.findall(
+                    rb"\x1b\[(\d+);1H\x1b\[[0-9;]*m(.*?)\x1b\[0m\x1b\[K", frame,
+                )
+                lines = [text.decode("utf-8", errors="replace").rstrip() for _, text in matches]
+                self.assertEqual([int(row) for row, _ in matches], list(range(1, len(lines) + 1)))
+                self.assertNotIn(b"\n", frame, "a redraw must not scroll the terminal")
+                if lines and predicate(lines):
+                    self.frame_buffers[master] = pending
+                    return lines
+            if select.select([master], [], [], 0.1)[0]:
+                pending += os.read(master, 65536)
+            if process.poll() is not None:
+                break
+        self.fail(f"TUI did not produce the expected complete frame: {pending[-5000:]!r}")
+
+    def recording_env(self, name, dependencies, logs=False):
+        directory = Path(self.temporary.name) / name / "session"
+        directory.mkdir(parents=True)
+        preview = directory / "build-tail.scm"
+        if logs:
+            preview.write_text('((lines . (' + ' '.join(f'"log-{i:02}"' for i in range(10)) + ')))')
+        nodes = []
+        for node, deps in dependencies.items():
+            dep_text = " ".join(f'"{dep}"' for dep in deps)
+            nodes.append(
+                f'((id . "{node}") (name . "{node}") (kind . build) (state . cancelled) '
+                f'(started . 100) (deps . ({dep_text})) (outputs . ("/output/{node}"))'
+                + (f' (log-tail . "{preview}")' if logs else '') + ')'
+            )
+        children = {dep for deps in dependencies.values() for dep in deps}
+        roots = " ".join(f'"{node}"' for node in dependencies if node not in children)
+        (directory / "snapshot.scm").write_text(
+            f'((schema . 1) (id . "{name}") (pid . 0) (status . interrupted) '
+            '(started . 100) (ended . 120) (command . ("build" "test")) '
+            f'(roots . ({roots})) (nodes . ({" ".join(nodes)})))'
+        )
+        return self.env | {"GUIX_PROGRESS_STATE_DIRECTORY": str(directory.parent)}
 
     def wait_tui(self, process, master):
         # A real terminal continuously consumes output, including redraws queued
@@ -273,6 +324,13 @@ class Integration(unittest.TestCase):
             self.assertEqual(process.returncode, -signal.SIGTERM)
             self.assertIn("(status . interrupted)", snapshot.read_text())
             self.assertIn("(exit-code . 143)", snapshot.read_text())
+            first = self.run_guix("progress", "--once", env=env).stdout
+            time.sleep(1.1)
+            second = self.run_guix("progress", "--once", env=env).stdout
+            # Host load/clock summaries change; session and derivation durations must not.
+            stable = lambda text: [line for line in text.splitlines()
+                                   if "elapsed" in line or "cancelled" in line]
+            self.assertEqual(stable(first), stable(second))
 
     def test_10_inherited_session_does_not_overwrite_its_parent(self):
         parent = self.latest()
@@ -320,40 +378,38 @@ class Integration(unittest.TestCase):
                     return None
                 snapshot = self.latest()
                 for tail in snapshot.parent.glob("logs/*.scm"):
-                    if "derivation-log-11" in tail.read_text():
+                    if ("derivation-log-11" in tail.read_text()
+                            and "(state . building)" in snapshot.read_text()):
                         return snapshot
                 return None
 
-            self.wait_for(initial_tail)
+            snapshot = self.wait_for(initial_tail)
+            self.assertIsNone(build.poll(), "initial logs were not published until after the build")
+            self.assertIn("(state . building)", snapshot.read_text())
             viewer, master, slave, original = self.open_tui(rows=14)
-            initial = self.read_until(viewer, master, b"q Quit")
-            self.assertIn(b"COMMAND LOG", initial)
-            self.assertNotIn(b"SELECTED DERIVATION", initial)
+            initial = "\n".join(self.read_frame(viewer, master))
+            self.assertIn("COMMAND LOG", initial)
+            self.assertNotIn("SELECTED DERIVATION", initial)
             os.write(master, b"j")
-            # Read a whole frame: on a short terminal the tenth log row comes
-            # after derivation-log-11 if the later batch has already arrived.
-            screen = self.read_until(viewer, master, b"q Quit")
-            self.assertIn(b"SELECTED DERIVATION", screen)
-            self.assertNotIn(b"BUILD LOG", screen)
-            log_lines = [line for line in screen.splitlines() if b"derivation-log-" in line]
+            pane_rows = self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
+            screen = "\n".join(pane_rows)
+            self.assertNotIn("BUILD LOG", screen)
+            log_lines = [line for line in pane_rows if "derivation-log-" in line]
             self.assertEqual(len(log_lines), 10)
-            updated = b"derivation-log-live-update" in screen
-            first = 3 if updated else 2
-            for number in range(first, 12):
-                self.assertIn(f"derivation-log-{number:02}".encode(), screen)
-            self.assertNotIn(b"derivation-log-00", screen)
-            self.assertNotIn(b"derivation-log-01", screen)
-            self.assertLess(screen.index(b"Outputs:"), screen.index(f"derivation-log-{first:02}".encode()))
-            pane_rows = screen[screen.index(b"Outputs:"):].split(b"\r\r\n")
-            separator = pane_rows[1].removeprefix(b"\x1b[0m").removesuffix(b"\x1b[0m\x1b[K")
-            self.assertEqual(separator.strip(), b"")
-            self.assertIn(f"derivation-log-{first:02}".encode(), pane_rows[2])
-            if not updated:
-                self.read_until(viewer, master, b"derivation-log-live-update")
+            self.assertNotIn("derivation-log-live-update", screen)
+            for number in range(2, 12):
+                self.assertIn(f"derivation-log-{number:02}", screen)
+            self.assertNotIn("derivation-log-00", screen)
+            self.assertNotIn("derivation-log-01", screen)
+            output_row = next(i for i, line in enumerate(pane_rows) if "Outputs:" in line)
+            self.assertEqual(pane_rows[output_row + 1], "")
+            self.assertIn("derivation-log-02", pane_rows[output_row + 2])
+            self.read_frame(viewer, master, lambda lines: any("derivation-log-live-update" in s for s in lines))
+            self.assertIsNone(build.poll(), "live update was only displayed after completion")
             os.write(master, b"\x1b")
-            self.read_until(viewer, master, b"COMMAND LOG")
+            self.read_frame(viewer, master, lambda lines: any("COMMAND LOG" in s for s in lines))
             os.write(master, b"j")
-            self.read_until(viewer, master, b"SELECTED DERIVATION")
+            self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
             os.write(master, b"q")
             self.wait_tui(viewer, master)
             self.assertEqual(termios.tcgetattr(slave), original)
@@ -420,6 +476,69 @@ class Integration(unittest.TestCase):
         screen = self.read_until(viewer, master, b"legacy-line-19")
         self.assertIn(b"legacy-line-10", screen)
         self.assertNotIn(b"legacy-line-09", screen)
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+
+    def test_17_shared_occurrence_navigation_does_not_loop(self):
+        env = self.recording_env("shared-navigation", {
+            "root": ["left", "right"], "left": ["shared"],
+            "right": ["shared"], "shared": [], "zz-after": [],
+        })
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master)
+
+        def selected_name(name):
+            return lambda lines: f" /output/{name}" in "\n".join(lines)
+
+        # Stop on the second occurrence, wait through a refresh, then move past it.
+        os.write(master, b"jjjjj")
+        lines = self.read_frame(viewer, master, selected_name("shared"))
+        self.assertIn("[shared]", "\n".join(lines))
+        time.sleep(0.6)
+        os.write(master, b"j")
+        self.read_frame(viewer, master, selected_name("zz-after"))
+        os.write(master, b"k")
+        self.read_frame(viewer, master, selected_name("shared"))
+        os.write(master, b"k")
+        self.read_frame(viewer, master, selected_name("right"))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+
+    def test_18_wheel_bursts_are_drained_and_terminal_modes_restored(self):
+        env = self.recording_env("wheel-navigation", {f"job-{i:03}": [] for i in range(200)})
+        viewer, master, slave, original = self.open_tui(env=env)
+        startup = self.read_until(viewer, master, b"\x1b[J")
+        self.assertIn(b"\x1b[?1000h", startup)
+        self.assertIn(b"\x1b[?1006h", startup)
+        started = time.monotonic()
+        os.write(master, b"\x1b[<65;120;45M" * 100)
+        self.read_frame(viewer, master, lambda lines: " /output/job-099" in "\n".join(lines), timeout=3)
+        self.assertLess(time.monotonic() - started, 3)
+        os.write(master, b"\x1b[<64;120;45M" * 99)
+        self.read_frame(viewer, master, lambda lines: " /output/job-000" in "\n".join(lines), timeout=3)
+        os.write(master, b"q")
+        cleanup = self.read_until(viewer, master, b"\x1b[?1049l")
+        self.assertIn(b"\x1b[?1000l", cleanup)
+        self.assertIn(b"\x1b[?1006l", cleanup)
+        self.wait_tui(viewer, master)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_19_escape_without_command_logs_restores_the_header(self):
+        env = self.recording_env("empty-command-log", {f"job-{i:03}": [] for i in range(30)}, logs=True)
+        viewer, master, slave, original = self.open_tui(env=env, rows=14)
+        self.read_frame(viewer, master)
+        for _ in range(3):
+            os.write(master, b"j" * 25)
+            self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
+            os.write(master, b"\x1b")
+            lines = self.read_frame(viewer, master, lambda lines: any("COMMAND LOG" in s for s in lines))
+            self.assertEqual(len(lines), 14)
+            self.assertTrue(lines[0].startswith(" GUIX PROGRESS"))
+            self.assertIn("elapsed 0:20", lines[2])
+            self.assertIn("No command output available yet.", lines[-2])
+            self.assertTrue(lines[-1].startswith(" q Quit"))
+            self.assertNotIn("SELECTED DERIVATION", "\n".join(lines))
+            self.assertNotIn("log-09", "\n".join(lines))
         os.write(master, b"q")
         self.wait_tui(viewer, master)
 

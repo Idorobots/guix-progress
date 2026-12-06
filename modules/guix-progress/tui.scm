@@ -74,7 +74,8 @@
     (define (visit node depth path)
       (let* ((id (field node 'id)) (shared? (hash-ref seen id)))
         (when (matches? node path)
-          (set! rows (cons `((node . ,node) (depth . ,depth) (shared? . ,shared?)) rows))
+          (set! rows (cons `((node . ,node) (path . ,(reverse (cons id path)))
+                            (depth . ,depth) (shared? . ,shared?)) rows))
           (hash-set! seen id #t)
           (unless (or shared? (member id collapsed))
             (for-each (lambda (child) (visit child (+ 1 depth) (cons id path)))
@@ -100,7 +101,8 @@
                           (string-contains-ci (field node 'name "") filter)
                           (string-contains-ci (field node 'id "") filter)
                           (string-contains-ci (symbol->string (field node 'state)) filter)))
-             (set! rows (cons `((node . ,node) (depth . 0)) rows))))
+             (set! rows (cons `((node . ,node) (path . (,(field node 'id)))
+                               (depth . 0)) rows))))
          (sort (field snapshot 'nodes '()) node<?)))
     (reverse rows)))
 
@@ -130,16 +132,32 @@
   (and (integer? selected) (<= 0 selected) (< selected (length rows))
        (field (list-ref rows selected) 'node)))
 
+(define (selection-index rows selection)
+  ;; Paths identify DAG occurrences, not just derivations.  Fall back to the
+  ;; same derivation, then its nearest visible ancestor after a fold/filter.
+  (cond
+   ((null? rows) #f)
+   ((integer? selection) (max 0 (min selection (- (length rows) 1))))
+   ((pair? selection)
+    (or (list-index (lambda (row) (equal? selection (field row 'path))) rows)
+        (list-index (lambda (row) (equal? (last selection) (field (field row 'node) 'id))) rows)
+        (let loop ((path (drop-right selection 1)))
+          (and (pair? path)
+               (or (list-index (lambda (row) (equal? path (field row 'path))) rows)
+                   (loop (drop-right path 1)))))))
+   (else #f)))
+
 (define (selected-log-lines snapshot node)
   (if node
-      (let ((tail (field node 'log-tail)))
-        (if (and tail (file-exists? tail))
-            (tail-lines (read-tail tail))
-            (read-build-tail
-             (or (let ((file (field node 'log)))
-                   (and file (not (string-null? file)) file))
-                 (and (string-suffix? ".drv" (field node 'id ""))
-                      (derivation-log-file (field node 'id)))))))
+      (let* ((preview (tail-lines (read-tail (field node 'log-tail))))
+             (recorded (field node 'log)))
+        (if (pair? preview) preview
+            (let ((legacy (read-build-tail (and recorded
+                                               (not (string-null? recorded)) recorded))))
+              (if (pair? legacy) legacy
+                  (read-build-tail
+                   (and (string-suffix? ".drv" (field node 'id ""))
+                        (derivation-log-file (field node 'id))))))))
       (tail-lines (read-tail (field snapshot 'command-log)))))
 
 (define (dashboard-layout height details? logs chosen)
@@ -161,6 +179,7 @@
                            (editing? #f) (details? #t) (logs '()))
   "Return (STYLE . TEXT) lines.  Rendering is separate from terminal effects."
   (let* ((nodes (field snapshot 'nodes '()))
+         (session-end (effective-end snapshot))
          (builds (work-counts nodes)) (downloads (work-counts nodes 'substitution))
          (active (count (lambda (session) (eq? (effective-status session) 'running)) sessions))
          (chosen (selected-node rows selected))
@@ -182,7 +201,7 @@
                      (format #f " ~a  PID ~a  ~a  elapsed ~a"
                              (field snapshot 'id) (field snapshot 'pid)
                              (effective-status snapshot)
-                             (duration (field snapshot 'started) (field snapshot 'ended)))
+                             (duration (field snapshot 'started) session-end))
                      " No recorded sessions. Start: guix progress -- build PACKAGE"))
            (cons 'normal (string-append " " (string-join (field snapshot 'command '()) " ")))
            (cons 'builds
@@ -217,7 +236,8 @@
                               (format #f " ~a ~a ~a ~a ~a~a~a"
                                       (fit (field node 'state) 13)
                                       (fit (field node 'system "-") 16)
-                                      (fit (duration (field node 'started) (field node 'ended)) 7)
+                                      (fit (duration (field node 'started)
+                                                     (or (field node 'ended) session-end)) 7)
                                       (fit (if percent (format #f "~a ~a%" phase (inexact->exact (round percent))) phase) 14)
                                       tree-prefix (field node 'name)
                                       (if (field row 'shared?) " [shared]" ""))))))))
@@ -274,11 +294,12 @@
     ((cached available) "2;37") (else "0")))
 
 (define (draw lines port width)
-  (display "\x1b[H" port)
+  ;; Address rows explicitly. Newlines at the bottom of a resized screen can
+  ;; scroll the entire dashboard and leave the header mixed with the old pane.
   (for-each (lambda (line index)
-              (format port "\x1b[~am~a\x1b[0m\x1b[K"
-                      (style-code (car line)) (fit (cdr line) (max 1 (- width 1))))
-              (unless (= index (- (length lines) 1)) (display "\r\n" port)))
+              (format port "\x1b[~a;1H\x1b[~am~a\x1b[0m\x1b[K"
+                      (+ index 1) (style-code (car line))
+                      (fit (cdr line) (max 1 (- width 1)))))
             lines (iota (length lines)))
   (display "\x1b[J" port)
   (force-output port))
@@ -297,16 +318,55 @@
   (and (wait-input port refresh)
        (let ((char (read-char port)))
          (cond
-          ((eof-object? char) "q")
-          ((char=? char #\esc)
-           (let loop ((key "\x1b") (left 6))
-             (if (and (> left 0) (wait-input port 0.015))
-                 (let* ((char (read-char port))
-                        (next (string-append key (string char))))
-                   (if (or (char-alphabetic? char) (char=? char #\~)) next
-                       (loop next (- left 1))))
-                 key)))
-          (else (string char))))))
+           ((eof-object? char) "q")
+           ((char=? char #\esc)
+            (if (and (wait-input port 0.015)
+                     (memv (peek-char port) '(#\[ #\O)))
+                (let ((prefix (string #\esc (read-char port))))
+                  (let loop ((key prefix) (left 64))
+                    (if (and (> left 0) (wait-input port 0.015))
+                        (let* ((char (read-char port))
+                               (next (if (eof-object? char) key
+                                         (string-append key (string char)))))
+                          (cond
+                           ((eof-object? char) next)
+                           ;; X10 mouse reports have three bytes after CSI M.
+                           ((string=? next "\x1b[M")
+                            (let mouse ((key next) (left 3))
+                              (if (and (> left 0) (wait-input port 0.015))
+                                  (let ((char (read-char port)))
+                                    (if (eof-object? char) key
+                                        (mouse (string-append key (string char)) (- left 1))))
+                                  key)))
+                           ((char<=? #\@ char #\~) next)
+                           (else (loop next (- left 1)))))
+                        key)))
+                "\x1b"))
+           (else (string char))))))
+
+(define (read-keys port refresh)
+  ;; Drain bursts before touching disk or painting. Bound the batch so a busy
+  ;; input source cannot starve the display or signal handling.
+  (let ((first (read-key port refresh)))
+    (if (not first) '()
+        (let loop ((keys (list first)) (left 127))
+          (if (and (> left 0) (wait-input port 0) (not (eof-object? (peek-char port))))
+              (let ((key (read-key port 0)))
+                (if key (loop (cons key keys) (- left 1)) (reverse keys)))
+              (reverse keys))))))
+
+(define (navigation-key key)
+  (cond
+   ((member key '("j" "\x1b[B" "\x1bOB")) 'down)
+   ((member key '("k" "\x1b[A" "\x1bOA")) 'up)
+   ((and (string-prefix? "\x1b[<" key) (string-suffix? "M" key))
+    (let ((button (string->number (car (string-split
+                                      (substring key 3 (- (string-length key) 1)) #\;)))))
+      (and button (case (logand button #x43) ((64) 'up) ((65) 'down) (else #f)))))
+   ((and (string-prefix? "\x1b[M" key) (= (string-length key) 6))
+    (case (- (char->integer (string-ref key 3)) 32)
+      ((64) 'up) ((65) 'down) (else #f)))
+   (else #f)))
 
 (define (call-with-terminal input output thunk)
   (let* ((fd (fileno input)) (original (tcgetattr fd))
@@ -320,12 +380,12 @@
                            (termios-input-speed original) (termios-output-speed original)))
          (stop? #f) (handlers '()))
     (define (leave-screen)
-      (display "\x1b[0m\x1b[?25h\x1b[?1049l" output)
+      (display "\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l" output)
       (force-output output)
       (tcsetattr fd (tcsetattr-action TCSANOW) original))
     (define (enter-screen)
       (tcsetattr fd (tcsetattr-action TCSANOW) raw)
-      (display "\x1b[?1049h\x1b[?25l\x1b[2J" output)
+      (display "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J" output)
       (force-output output))
     (dynamic-wind
       (lambda ()
@@ -361,66 +421,89 @@
                                     #:selected #f #:details? #f
                                     #:logs (selected-log-lines snapshot #f))))
       (call-with-terminal
-       (current-input-port) (current-output-port)
-       (lambda (stop?)
-         (let loop ((id session-id) (selected #f) (offset 0) (filter "")
-                    (editing? #f) (tree? #t) (cached? #f) (sort-name? #f)
-                    (collapsed '()) (details? #t))
-           (let* ((sessions (read-sessions root)) (snapshot (pick sessions id))
-                  (id (and snapshot (field snapshot 'id)))
-                  (rows (derivation-rows snapshot #:tree? tree? #:cached? cached?
-                                         #:filter filter #:collapsed collapsed #:sort-name? sort-name?))
-                  ;; Preserve the chosen derivation when state sorting changes.
-                  (selected (cond ((null? rows) #f)
-                                  ((string? selected)
-                                   (list-index (lambda (row) (string=? selected (field (field row 'node) 'id))) rows))
-                                  ((integer? selected) (max 0 (min selected (- (length rows) 1))))
-                                  (else #f)))
-                  (chosen (selected-node rows selected))
+        (current-input-port) (current-output-port)
+        (lambda (stop?)
+         (let ((sessions '()) (read-at #f)
+               (row-snapshot #f) (row-options #f) (cached-rows '()))
+          (define (rows-for snapshot tree? cached? filter collapsed sort-name?)
+            (let ((options (list tree? cached? filter collapsed sort-name?)))
+              (unless (and (eq? snapshot row-snapshot) (equal? options row-options))
+                (set! cached-rows
+                      (derivation-rows snapshot #:tree? tree? #:cached? cached?
+                                       #:filter filter #:collapsed collapsed #:sort-name? sort-name?))
+                (set! row-snapshot snapshot)
+                (set! row-options options))
+              cached-rows))
+          (let loop ((id session-id) (selected #f) (offset 0) (filter "")
+                     (editing? #f) (tree? #t) (cached? #f) (sort-name? #f)
+                     (collapsed '()) (details? #t))
+            ;; Navigation uses the last snapshot; disk polling follows the
+            ;; refresh clock rather than the number of wheel/key events.
+            (when (or (not read-at) (>= (- (now) read-at) refresh))
+              (set! sessions (read-sessions root))
+              (set! read-at (now)))
+            (let* ((snapshot (pick sessions id))
+                   (id (and snapshot (field snapshot 'id)))
+                   (rows (rows-for snapshot tree? cached? filter collapsed sort-name?))
+                   (selected (selection-index rows selected))
+                   (chosen (selected-node rows selected))
                   (logs (selected-log-lines snapshot chosen))
                   (height (max 1 (terminal-rows))) (width (terminal-columns))
                   ;; Navigation still moves one row when the log fills the screen.
                   (capacity (max 1 (caddr (dashboard-layout height details? logs chosen))))
-                  (offset (max 0 (min offset (or selected offset))))
-                  (offset (if (and selected (>= selected (+ offset capacity))) (+ 1 (- selected capacity)) offset)))
-             (draw (render-dashboard snapshot sessions rows #:width width #:height height
+                   (offset (max 0 (min offset (max 0 (- (length rows) capacity))
+                                       (or selected offset))))
+                   (offset (if (and selected (>= selected (+ offset capacity))) (+ 1 (- selected capacity)) offset)))
+              (define (rebuild!)
+                (let ((path (and selected (field (list-ref rows selected) 'path))))
+                  (set! rows (rows-for snapshot tree? cached? filter collapsed sort-name?))
+                  (set! selected (selection-index rows path))))
+              (draw (render-dashboard snapshot sessions rows #:width width #:height height
                                      #:selected selected #:offset offset #:filter filter
                                      #:tree? tree? #:editing? editing? #:details? details? #:logs logs)
                    (current-output-port) width)
-             (let* ((key (read-key (current-input-port) refresh))
-                    (node (selected-node rows selected))
-                    (node-id (and node (field node 'id))))
-               (cond
-                ((or (stop?) (and (not editing?) (member key '("q" "Q" "\x1b[21~")))) #t)
-                (editing?
-                 (cond
-                  ((member key '("\r" "\n" "\x1b")) (set! editing? #f))
-                  ((member key '("\x7f" "\b"))
-                   (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
-                  ((and key (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
-                   (set! filter (string-append filter key))))
-                 (loop id (and selected 0) 0 filter editing? tree? cached? sort-name? collapsed details?))
-                (else
-                 (cond
-                  ((member key '("j" "\x1b[B")) (set! selected (if selected (+ selected 1) 0)))
-                  ((member key '("k" "\x1b[A")) (set! selected (max 0 (- (or selected 1) 1))))
-                  ((equal? key "\x1b[6~") (set! selected (+ (or selected 0) capacity)))
-                  ((equal? key "\x1b[5~") (set! selected (max 0 (- (or selected 0) capacity))))
-                  ((equal? key "\x1b") (set! selected #f))
-                  ((equal? key "\t")
-                   (let ((index (or (list-index (lambda (session) (equal? id (field session 'id))) sessions) 0)))
-                     (when (pair? sessions)
-                       (set! id (field (list-ref sessions (modulo (+ index 1) (length sessions))) 'id)))
-                     (set! selected #f) (set! offset 0)))
-                  ((equal? key "/") (set! editing? #t))
-                  ((equal? key "t") (set! tree? (not tree?)))
-                  ((equal? key "a") (set! cached? (not cached?)))
-                  ((equal? key "s") (set! sort-name? (not sort-name?)))
-                  ((member key '("\r" "\n")) (set! details? (not details?)))
-                  ((and node-id (equal? key "\x1b[D")) (set! collapsed (cons node-id collapsed)))
-                  ((and node-id (equal? key "\x1b[C")) (set! collapsed (delete node-id collapsed))))
-                 (loop id
-                       (if (and (integer? selected) (pair? rows))
-                           (field (field (list-ref rows (min selected (- (length rows) 1))) 'node) 'id)
-                           selected)
-                       offset filter editing? tree? cached? sort-name? collapsed details?))))))))))
+              (let ((keys (read-keys (current-input-port) refresh)) (quit? #f))
+                (for-each
+                 (lambda (key)
+                   (unless quit?
+                     (let* ((node (selected-node rows selected))
+                            (node-id (and node (field node 'id)))
+                            (navigation (navigation-key key)))
+                       (cond
+                        ((and (not editing?) (member key '("q" "Q" "\x1b[21~")))
+                         (set! quit? #t))
+                        (editing?
+                         (cond
+                          ((member key '("\r" "\n" "\x1b")) (set! editing? #f))
+                          ((member key '("\x7f" "\b"))
+                           (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
+                          ((and (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
+                           (set! filter (string-append filter key))))
+                         (rebuild!) (set! offset 0))
+                        (else
+                         (cond
+                          ((eq? navigation 'down) (set! selected (if selected (+ selected 1) 0)))
+                          ((eq? navigation 'up) (set! selected (max 0 (- (or selected 1) 1))))
+                          ((equal? key "\x1b[6~") (set! selected (+ (or selected 0) capacity)))
+                          ((equal? key "\x1b[5~") (set! selected (max 0 (- (or selected 0) capacity))))
+                          ((equal? key "\x1b") (set! selected #f))
+                          ((equal? key "\t")
+                           (let ((index (or (list-index (lambda (session) (equal? id (field session 'id))) sessions) 0)))
+                             (when (pair? sessions)
+                               (set! snapshot (list-ref sessions (modulo (+ index 1) (length sessions))))
+                               (set! id (field snapshot 'id)))
+                             (set! selected #f) (set! offset 0) (rebuild!)))
+                          ((equal? key "/") (set! editing? #t))
+                          ((equal? key "t") (set! tree? (not tree?)) (rebuild!))
+                          ((equal? key "a") (set! cached? (not cached?)) (rebuild!))
+                          ((equal? key "s") (set! sort-name? (not sort-name?)) (rebuild!))
+                          ((member key '("\r" "\n")) (set! details? (not details?)))
+                          ((and node-id (member key '("\x1b[D" "\x1bOD")))
+                           (set! collapsed (cons node-id collapsed)) (rebuild!))
+                          ((and node-id (member key '("\x1b[C" "\x1bOC")))
+                           (set! collapsed (delete node-id collapsed)) (rebuild!)))
+                         (set! selected (selection-index rows selected)))))))
+                 keys)
+                (if (or quit? (stop?)) #t
+                    (loop id (and selected (field (list-ref rows selected) 'path))
+                          offset filter editing? tree? cached? sort-name? collapsed details?))))))))))

@@ -17,7 +17,7 @@
             session-journal! session-save! session-finish! session-close!
             session-log-file session-append-log! session-flush-logs! session-reset-log!
             session-builder session-set-builder!
-            read-snapshot read-sessions effective-status work-counts
+            read-snapshot read-sessions effective-status effective-end work-counts
             process-stamp now))
 
 (define* (field object key #:optional (default #f))
@@ -214,7 +214,8 @@
            (when (memq (field node 'state) '(pending building substituting))
              (session-update-node! session (field node 'id)
                                    `((state . ,(if (eq? status 'interrupted)
-                                                    'cancelled 'blocked))))))
+                                                    'cancelled 'blocked))
+                                     (ended . ,(field (session-metadata session) 'ended))))))
          (session-nodes session)))
       (session-journal! session 'session-finished (list status exit-code))
       (session-flush-logs! session)
@@ -251,6 +252,14 @@
                                (process-stamp (field snapshot 'pid))))))
         'lost
         status)))
+
+(define (effective-end snapshot)
+  ;; A vanished client cannot record its exact end.  Freeze at its last known
+  ;; update rather than continuing to charge elapsed time forever.  This also
+  ;; handles old recordings that have a terminal status but no end timestamp.
+  (or (field snapshot 'ended)
+      (and (not (eq? (effective-status snapshot) 'running))
+           (or (field snapshot 'updated) (field snapshot 'started)))))
 
 (define* (work-counts nodes #:optional (kind 'build))
   (fold (lambda (node counts)
