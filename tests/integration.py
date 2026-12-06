@@ -11,7 +11,7 @@ import gzip
 import os
 from pathlib import Path
 import pty
-import re
+import pyte
 import select
 import shutil
 import signal
@@ -26,6 +26,29 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIX = os.environ.get("GUIX", "guix")
+
+
+class TerminalScreen(pyte.Screen):
+    """Add VT scroll-up/down, which ncurses uses but pyte 0.8 omits."""
+
+    def scroll_up(self, count=1):
+        y = self.cursor.y
+        self.cursor.y = self.margins.bottom if self.margins else self.lines - 1
+        for _ in range(min(count or 1, self.lines)):
+            self.index()
+        self.cursor.y = y
+
+    def scroll_down(self, count=1):
+        y = self.cursor.y
+        self.cursor.y = self.margins.top if self.margins else 0
+        for _ in range(min(count or 1, self.lines)):
+            self.reverse_index()
+        self.cursor.y = y
+
+
+class TerminalStream(pyte.ByteStream):
+    csi = dict(pyte.ByteStream.csi, S="scroll_up", T="scroll_down")
+    events = pyte.ByteStream.events | {"scroll_up", "scroll_down"}
 
 
 @unittest.skipUnless(shutil.which(GUIX), "Guix is required")
@@ -93,18 +116,32 @@ class Integration(unittest.TestCase):
             time.sleep(0.05)
         self.fail("timed out waiting for live state")
 
-    def open_tui(self, columns=130, rows=30, env=None):
+    def open_tui(self, columns=130, rows=30, env=None, command=("progress",)):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         original = termios.tcgetattr(slave)
         process = subprocess.Popen(
-            [GUIX, "progress"], cwd=ROOT, env=env or self.env,
+            [GUIX, *command], cwd=ROOT, env=env or self.env,
             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
         )
         self.addCleanup(self.cleanup_process, process)
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        if not hasattr(self, "terminals"):
+            self.terminals = {}
+        screen = TerminalScreen(columns, rows)
+        self.terminals[master] = (screen, TerminalStream(screen))
         return process, master, slave, original
+
+    def terminal_output(self, master, data):
+        self.terminals[master][1].feed(data)
+
+    def resize_tui(self, process, master, slave, columns, rows):
+        self.terminals[master][0].resize(rows, columns)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        # A real controlling TTY delivers this automatically. Our subprocess
+        # has a new session but deliberately no controlling terminal.
+        process.send_signal(signal.SIGWINCH)
 
     def read_until(self, process, master, needle, timeout=15):
         output = bytearray()
@@ -118,35 +155,36 @@ class Integration(unittest.TestCase):
                         break
                     raise
                 output.extend(chunk)
-                if needle in output:
-                    return bytes(output)
-            if process.poll() is not None:
+                self.terminal_output(master, chunk)
+                visible = "\n".join(self.terminals[master][0].display).encode()
+                if needle in output or needle in visible:
+                    return bytes(output) + b"\n" + visible
+            if process.poll() is not None and not select.select([master], [], [], 0)[0]:
                 break
         self.fail(f"TUI did not produce {needle!r}: {bytes(output)[-5000:]!r}")
 
     def read_frame(self, process, master, predicate=lambda lines: True, timeout=15):
-        """Consume complete addressed frames, retaining partial/queued frames."""
-        if not hasattr(self, "frame_buffers"):
-            self.frame_buffers = {}
-        pending = self.frame_buffers.get(master, b"")
+        """Check the emulated screen, including ncurses' incremental updates."""
+        screen = self.terminals[master][0]
         deadline = time.monotonic() + timeout
+        received = False
         while time.monotonic() < deadline:
-            while b"\x1b[J" in pending:
-                frame, pending = pending.split(b"\x1b[J", 1)
-                matches = re.findall(
-                    rb"\x1b\[(\d+);1H\x1b\[[0-9;]*m(.*?)\x1b\[0m\x1b\[K", frame,
-                )
-                lines = [text.decode("utf-8", errors="replace").rstrip() for _, text in matches]
-                self.assertEqual([int(row) for row, _ in matches], list(range(1, len(lines) + 1)))
-                self.assertNotIn(b"\n", frame, "a redraw must not scroll the terminal")
-                if lines and predicate(lines):
-                    self.frame_buffers[master] = pending
-                    return lines
-            if select.select([master], [], [], 0.1)[0]:
-                pending += os.read(master, 65536)
+            if select.select([master], [], [], 0.02)[0]:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                self.terminal_output(master, data)
+                received = True
+                continue
+            lines = [line.rstrip() for line in screen.display]
+            if received and any("q Quit" in line for line in lines) and predicate(lines):
+                return lines
             if process.poll() is not None:
                 break
-        self.fail(f"TUI did not produce the expected complete frame: {pending[-5000:]!r}")
+        self.fail(f"TUI did not display the expected screen: {screen.display!r}")
 
     def recording_env(self, name, dependencies, logs=False):
         directory = Path(self.temporary.name) / name / "session"
@@ -178,7 +216,7 @@ class Integration(unittest.TestCase):
         while process.poll() is None and time.monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
                 try:
-                    os.read(master, 65536)
+                    self.terminal_output(master, os.read(master, 65536))
                 except OSError as error:
                     if error.errno != errno.EIO:
                         raise
@@ -203,7 +241,8 @@ class Integration(unittest.TestCase):
             viewer, master, slave, original = self.open_tui()
             screen = self.read_until(viewer, master, b"q Quit")
             self.assertIn(b"\x1b[?1049h", screen)
-            self.assertNotIn(b"\x1b[30;42m", screen)  # No selected row at startup.
+            self.assertFalse(any(cell.bg == "green" for row in self.terminals[master][0].buffer.values()
+                                 for cell in row.values()))  # No selection at startup.
             self.assertIn(b"COMMAND LOG", screen)
             self.assertIn(b"4 known", screen)
             os.write(master, b"j")
@@ -211,10 +250,10 @@ class Integration(unittest.TestCase):
 
             os.write(master, b"/progress-test-left\r")
             self.read_until(viewer, master, b"progress-test-left")
-            os.write(master, b"\x1b[D\x1b[Ctsajk\r")
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 8, 40, 0, 0))
+            os.write(master, b"\x1bOD\x1bOCtsajk\r")
+            self.resize_tui(viewer, master, slave, columns=40, rows=8)
             self.read_until(viewer, master, b"Resize the terminal")
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 130, 0, 0))
+            self.resize_tui(viewer, master, slave, columns=130, rows=30)
             self.read_until(viewer, master, b"GUIX PROGRESS")
             os.write(master, b"q")
             self.wait_tui(viewer, master)
@@ -241,12 +280,15 @@ class Integration(unittest.TestCase):
             self.assertNotIn("\x1b", plain)
 
     def test_02_tui_signal_restores_terminal(self):
-        viewer, master, slave, original = self.open_tui()
-        self.read_until(viewer, master, b"GUIX PROGRESS")
-        viewer.send_signal(signal.SIGINT)
-        self.wait_tui(viewer, master)
-        self.assertEqual(viewer.returncode, 0)
-        self.assertEqual(termios.tcgetattr(slave), original)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                viewer, master, slave, original = self.open_tui()
+                self.read_frame(viewer, master)
+                viewer.send_signal(sig)
+                self.wait_tui(viewer, master)
+                self.assertEqual(viewer.returncode, 0)
+                self.assertEqual(termios.tcgetattr(slave), original)
+                self.assertNotIn(1000 << 5, self.terminals[master][0].mode)
 
     def test_03_dry_run_does_not_build(self):
         env = self.env | {"GUIX_PROGRESS_TEST_NONCE": uuid.uuid4().hex[:12]}
@@ -353,6 +395,82 @@ class Integration(unittest.TestCase):
         self.wait_tui(viewer, master)
         self.assertEqual(viewer.returncode, 0)
         self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_20_ncurses_keys_filter_and_details(self):
+        env = self.recording_env("ncurses-keys", {f"job-{i:03}": [] for i in range(50)})
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master)
+
+        def selected(name):
+            return lambda lines: f" /output/{name}" in "\n".join(lines)
+
+        os.write(master, b"\x1bOB")
+        self.read_frame(viewer, master, selected("job-000"))
+        os.write(master, b"\x1bOB")
+        self.read_frame(viewer, master, selected("job-001"))
+        os.write(master, b"\x1bOA")
+        self.read_frame(viewer, master, selected("job-000"))
+        os.write(master, b"\x1b[6~")
+        self.read_frame(viewer, master, selected("job-016"))
+        os.write(master, b"\x1b[5~")
+        self.read_frame(viewer, master, selected("job-000"))
+        os.write(master, b"/job-020\x7f1\r\x1bOB")
+        self.read_frame(viewer, master, selected("job-021"))
+        os.write(master, b"\r")
+        self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines)
+                        and not any("Outputs:" in s for s in lines))
+        os.write(master, b"\r")
+        self.read_frame(viewer, master, selected("job-021"))
+        # A standalone Escape adjacent to a letter must not swallow that letter.
+        os.write(master, b"\x1bq")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_21_wide_and_combining_log_text_does_not_wrap(self):
+        env = self.recording_env("unicode-log", {"job": []}, logs=True)
+        preview = Path(env["GUIX_PROGRESS_STATE_DIRECTORY"]) / "session/build-tail.scm"
+        preview.write_text('((lines . ("' + "界" * 80 + '" "Cafe\u0301 茶")))')
+        viewer, master, slave, original = self.open_tui(env=env, columns=80, rows=24)
+        self.read_frame(viewer, master)
+        os.write(master, b"j")
+        lines = self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
+        self.assertEqual(lines[-3], " " + "界" * 39)
+        self.assertEqual(lines[-2], " Café 茶")
+        self.assertTrue(lines[0].startswith(" GUIX PROGRESS"))
+        self.assertTrue(lines[-1].startswith(" q Quit"))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+
+    def test_22_monochrome_terminal_and_f10(self):
+        env = self.recording_env("monochrome", {"job": []}) | {"TERM": "vt100"}
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master)
+        os.write(master, b"j")
+        self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
+        self.assertTrue(any(cell.reverse for row in self.terminals[master][0].buffer.values()
+                            for cell in row.values()))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+        viewer, master, slave, original = self.open_tui()
+        self.read_frame(viewer, master)
+        os.write(master, b"\x1b[21~")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_23_exception_restores_terminal(self):
+        viewer, master, slave, original = self.open_tui(
+            command=("repl", "-L", "modules", "tests/fixtures/curses-error.scm"),
+        )
+        self.read_until(viewer, master, b"expected-viewer-error")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+        self.assertNotIn(1000 << 5, self.terminals[master][0].mode)
 
     def test_12_direct_store_api_and_later_batches_from_a_script(self):
         result = self.run_guix("progress", "--record-only", "--", "repl",
@@ -507,9 +625,10 @@ class Integration(unittest.TestCase):
     def test_18_wheel_bursts_are_drained_and_terminal_modes_restored(self):
         env = self.recording_env("wheel-navigation", {f"job-{i:03}": [] for i in range(200)})
         viewer, master, slave, original = self.open_tui(env=env)
-        startup = self.read_until(viewer, master, b"\x1b[J")
-        self.assertIn(b"\x1b[?1000h", startup)
-        self.assertIn(b"\x1b[?1006h", startup)
+        self.read_frame(viewer, master)
+        screen = self.terminals[master][0]
+        self.assertIn(1000 << 5, screen.mode)
+        self.assertIn(1006 << 5, screen.mode)
         started = time.monotonic()
         os.write(master, b"\x1b[<65;120;45M" * 100)
         self.read_frame(viewer, master, lambda lines: " /output/job-099" in "\n".join(lines), timeout=3)
@@ -517,9 +636,9 @@ class Integration(unittest.TestCase):
         os.write(master, b"\x1b[<64;120;45M" * 99)
         self.read_frame(viewer, master, lambda lines: " /output/job-000" in "\n".join(lines), timeout=3)
         os.write(master, b"q")
-        cleanup = self.read_until(viewer, master, b"\x1b[?1049l")
-        self.assertIn(b"\x1b[?1000l", cleanup)
-        self.assertIn(b"\x1b[?1006l", cleanup)
+        self.read_until(viewer, master, b"\x1b[?1049l")
+        self.assertNotIn(1000 << 5, screen.mode)
+        self.assertNotIn(1006 << 5, screen.mode)
         self.wait_tui(viewer, master)
         self.assertEqual(termios.tcgetattr(slave), original)
 

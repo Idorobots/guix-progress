@@ -82,19 +82,6 @@
   (length (render-dashboard graph '() rows #:width 100 #:height 24)))
 (test-equal "terminal controls are neutralized" "a [31mb c"
   (clean-text "a\x1b[31mb\nc"))
-(let* ((input (open-input-string "\x1b[<65;120;45M\x1b[<64;120;45M\x1bOB\x1b[Aq"))
-       (keys ((@@ (guix-progress tui) read-keys) input 0)))
-  (test-equal "long mouse reports and adjacent keys are consumed whole"
-    '("\x1b[<65;120;45M" "\x1b[<64;120;45M" "\x1bOB" "\x1b[A" "q")
-    (take keys 5))
-  (test-equal "wheel and alternate cursor keys decode as navigation"
-    '(down up down up)
-    (map (@@ (guix-progress tui) navigation-key) (take keys 4))))
-(let ((input (open-input-string "\x1bq")))
-  (test-equal "standalone Escape does not swallow the following command" "\x1b"
-    ((@@ (guix-progress tui) read-key) input 0))
-  (test-equal "the following command is still available" "q"
-    ((@@ (guix-progress tui) read-key) input 0)))
 
 (define log-text
   (string-concatenate (map (lambda (n) (format #f "test-log-~2,'0d\n" n)) (iota 20))))

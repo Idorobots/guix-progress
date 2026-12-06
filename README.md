@@ -23,8 +23,24 @@ Add this entry to your channels, alongside the Guix channel:
 
 Run `guix pull` after the implementation has been committed and published. The
 `.guix-channel` file selects `modules/`; channel installation compiles the Scheme
-modules and discovers `(guix extensions progress)`. No package installation or
-daemon modification is required. Pin the channel commit for reproducible use.
+modules and discovers `(guix extensions progress)`. Pin the channel commit for
+reproducible use.
+
+The interactive viewer uses **GNU Guile-Ncurses**. Install it with Guile so your
+profile supplies the Guile module search paths:
+
+```sh
+guix install guile guile-ncurses
+```
+
+It can also be run in a temporary environment:
+
+```sh
+guix shell guile guile-ncurses -- guix progress
+```
+
+Recording commands and plain-text `--once` snapshots require only Guix. Ncurses
+is loaded when opening the interactive viewer; no daemon modification is needed.
 
 ## Commands
 
@@ -76,7 +92,7 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | `q`, `F10`, `Ctrl-C` | Close the viewer |
 | `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
 | `Tab` | Next recorded session |
-| `j` / `k`, up / down | Select a derivation |
+| `j` / `k`, up / down, mouse wheel | Select a derivation |
 | Escape | Clear the selection and follow the command's output |
 | Page up / down | Move by a screen |
 | Left / right | Collapse / expand the selected tree node |
@@ -89,13 +105,19 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 The default session is the newest live session, or the newest recorded session
 when none is running.
 
+The viewer uses ncurses for terminfo-based keyboard and mouse decoding, buffered
+screen updates, colors, Unicode cell widths and terminal resizing. Monochrome
+terminals use reverse video for selection and headings. `ESCDELAY` can override
+the default 25 ms Escape-key disambiguation delay.
+
 ### Live log pane
 
 The TUI starts with no derivation selected and follows the command log. Selecting
 a derivation switches the bottom pane to its state, current phase and output list,
 then an empty separator line and **up to ten recent build-log lines**, refreshed
 as new output arrives. The selection follows the derivation identity when state
-sorting changes the row order.
+sorting changes the row order, including the specific occurrence of a shared
+dependency in the tree.
 
 With no derivation selected, the pane shows the **last ten lines of the wrapped
 command's combined stdout/stderr**, including output from child processes.
@@ -181,17 +203,33 @@ been tested against **Guix 1.5.0, revision
 
 ## Tests
 
+The development manifest supplies Guile-Ncurses and the Python `pyte` terminal
+emulator used by the PTY tests:
+
 ```sh
+guix shell -m manifest.scm
+```
+
+Inside that environment:
+
+```sh
+# Run the checkout's viewer, even if a channel version is installed.
+guix repl -L modules -c '(use-modules (guix-progress tui)) (run-viewer)'
+
 make check        # Compile channel modules, checking unbound-variable warnings.
 make unit         # Session, event, tree, rendering and handoff tests.
 make integration  # Actual daemon builds and pseudo-terminal interaction.
 make test         # Unit + integration.
 ```
 
-Integration tests require Python 3 and a reachable Guix daemon. They compile and
-run the channel modules, build tiny packages with a shared dependency, attach a
-real pseudo-terminal viewer, exercise navigation/filtering/resizing, and verify
+Integration tests require Python 3, `pyte`, Guile-Ncurses and a reachable Guix
+daemon. They compile and run the channel modules, build tiny packages with a
+shared dependency, attach a real pseudo-terminal viewer, exercise
+navigation/filtering/resizing, and verify
 terminal restoration, dry runs, failures, stdout, interruption and exec/resume.
+Assertions inspect the emulated terminal screen rather than depending on a
+particular sequence of redraw escape codes. CLI tests force the checkout's
+modules even when another version of the channel is installed.
 Log tests cover live updates, quiet builds, parallel job attribution, bounded
 tails, cleared selections, child output, split UTF-8, binary forwarding, and
 historical compressed logs.

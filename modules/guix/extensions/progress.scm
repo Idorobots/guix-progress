@@ -16,7 +16,7 @@
 (define (show-help)
   (display "Usage: guix progress [OPTIONS] [-- COMMAND ARGS...]
 
-With no command, display recorded Guix sessions in an htop-style terminal UI.
+With no command, display recorded Guix sessions using Guile-Ncurses.
 With a command, run the normal Guix subcommand and record its build activity.
 The command's stdout, diagnostics, and exit status retain their usual meaning.
 
@@ -34,7 +34,7 @@ Examples:
   guix time-machine -C channels.scm -- progress -- build hello
 
 Viewer keys: q quit, Tab session, / filter, t tree/list, s sort, a cached,
-             j/k or arrows move, left/right fold, Escape command log,
+             j/k, arrows or mouse wheel move, left/right fold, Escape command log,
              Enter details, PgUp/PgDn.
 "))
 

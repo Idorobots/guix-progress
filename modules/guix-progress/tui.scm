@@ -1,8 +1,9 @@
 ;;; SPDX-License-Identifier: MIT
-;;; An ANSI terminal UI, intentionally requiring no ncurses package at startup.
+;;; Dashboard model and navigation, with a lazily loaded Guile-Ncurses backend.
 
 (define-module (guix-progress tui)
-  #:use-module (guix build syscalls)
+  #:autoload (guix-progress curses)
+  (call-with-curses curses-size curses-draw curses-read-keys)
   #:use-module (guix-progress session)
   #:use-module (guix-progress logs)
   #:use-module ((guix store) #:select (derivation-log-file))
@@ -286,127 +287,6 @@
                              #:selected selected #:offset offset #:filter filter
                              #:tree? tree? #:editing? editing? #:details? details? #:logs logs)))
 
-(define (style-code style)
-  (case style
-    ((title) "1;37;44") ((session columns) "30;46") ((selected) "30;42")
-    ((footer) "30;46") ((builds building) "1;32") ((downloads substituting) "1;36")
-    ((failed blocked cancelled lost) "1;31") ((succeeded substituted) "32")
-    ((cached available) "2;37") (else "0")))
-
-(define (draw lines port width)
-  ;; Address rows explicitly. Newlines at the bottom of a resized screen can
-  ;; scroll the entire dashboard and leave the header mixed with the old pane.
-  (for-each (lambda (line index)
-              (format port "\x1b[~a;1H\x1b[~am~a\x1b[0m\x1b[K"
-                      (+ index 1) (style-code (car line))
-                      (fit (cdr line) (max 1 (- width 1)))))
-            lines (iota (length lines)))
-  (display "\x1b[J" port)
-  (force-output port))
-
-(define (wait-input port seconds)
-  (or (char-ready? port)
-      (catch 'system-error
-        (lambda ()
-          (let* ((whole (inexact->exact (floor seconds)))
-                 (micro (inexact->exact (floor (* 1000000 (- seconds whole))))))
-            (pair? (car (select (list port) '() '() whole micro)))))
-        (lambda args
-          (if (= EINTR (system-error-errno args)) #f (apply throw args))))))
-
-(define (read-key port refresh)
-  (and (wait-input port refresh)
-       (let ((char (read-char port)))
-         (cond
-           ((eof-object? char) "q")
-           ((char=? char #\esc)
-            (if (and (wait-input port 0.015)
-                     (memv (peek-char port) '(#\[ #\O)))
-                (let ((prefix (string #\esc (read-char port))))
-                  (let loop ((key prefix) (left 64))
-                    (if (and (> left 0) (wait-input port 0.015))
-                        (let* ((char (read-char port))
-                               (next (if (eof-object? char) key
-                                         (string-append key (string char)))))
-                          (cond
-                           ((eof-object? char) next)
-                           ;; X10 mouse reports have three bytes after CSI M.
-                           ((string=? next "\x1b[M")
-                            (let mouse ((key next) (left 3))
-                              (if (and (> left 0) (wait-input port 0.015))
-                                  (let ((char (read-char port)))
-                                    (if (eof-object? char) key
-                                        (mouse (string-append key (string char)) (- left 1))))
-                                  key)))
-                           ((char<=? #\@ char #\~) next)
-                           (else (loop next (- left 1)))))
-                        key)))
-                "\x1b"))
-           (else (string char))))))
-
-(define (read-keys port refresh)
-  ;; Drain bursts before touching disk or painting. Bound the batch so a busy
-  ;; input source cannot starve the display or signal handling.
-  (let ((first (read-key port refresh)))
-    (if (not first) '()
-        (let loop ((keys (list first)) (left 127))
-          (if (and (> left 0) (wait-input port 0) (not (eof-object? (peek-char port))))
-              (let ((key (read-key port 0)))
-                (if key (loop (cons key keys) (- left 1)) (reverse keys)))
-              (reverse keys))))))
-
-(define (navigation-key key)
-  (cond
-   ((member key '("j" "\x1b[B" "\x1bOB")) 'down)
-   ((member key '("k" "\x1b[A" "\x1bOA")) 'up)
-   ((and (string-prefix? "\x1b[<" key) (string-suffix? "M" key))
-    (let ((button (string->number (car (string-split
-                                      (substring key 3 (- (string-length key) 1)) #\;)))))
-      (and button (case (logand button #x43) ((64) 'up) ((65) 'down) (else #f)))))
-   ((and (string-prefix? "\x1b[M" key) (= (string-length key) 6))
-    (case (- (char->integer (string-ref key 3)) 32)
-      ((64) 'up) ((65) 'down) (else #f)))
-   (else #f)))
-
-(define (call-with-terminal input output thunk)
-  (let* ((fd (fileno input)) (original (tcgetattr fd))
-         ;; Guix's record constructor is syntax, so reference it at expansion time.
-         (raw ((@@ (guix build syscalls) termios)
-                           (termios-input-flags original) (termios-output-flags original)
-                           (termios-control-flags original)
-                           (logand (termios-local-flags original)
-                                   (lognot (logior (local-flags ICANON) (local-flags ECHO))))
-                           (termios-line-discipline original) (termios-control-chars original)
-                           (termios-input-speed original) (termios-output-speed original)))
-         (stop? #f) (handlers '()))
-    (define (leave-screen)
-      (display "\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l" output)
-      (force-output output)
-      (tcsetattr fd (tcsetattr-action TCSANOW) original))
-    (define (enter-screen)
-      (tcsetattr fd (tcsetattr-action TCSANOW) raw)
-      (display "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J" output)
-      (force-output output))
-    (dynamic-wind
-      (lambda ()
-        (for-each (lambda (signal)
-                    (set! handlers
-                          (cons (cons signal (sigaction signal (lambda (_) (set! stop? #t)))) handlers)))
-                  (list SIGINT SIGTERM))
-        (set! handlers
-              (cons (cons SIGTSTP
-                          (sigaction SIGTSTP
-                                     (lambda (_)
-                                       (leave-screen)
-                                       (kill (getpid) SIGSTOP)
-                                       (enter-screen))))
-                    handlers))
-        (enter-screen))
-      (lambda () (thunk (lambda () stop?)))
-      (lambda ()
-        (leave-screen)
-        (for-each (lambda (entry) (sigaction (car entry) (cadr entry) (cddr entry))) handlers)))))
-
 (define* (run-viewer #:key (root (state-directory)) (once? #f)
                      (session-id #f) (refresh 0.5))
   (define (pick sessions id)
@@ -420,9 +300,8 @@
                   (render-dashboard snapshot sessions rows #:height (+ 24 (length rows))
                                     #:selected #f #:details? #f
                                     #:logs (selected-log-lines snapshot #f))))
-      (call-with-terminal
-        (current-input-port) (current-output-port)
-        (lambda (stop?)
+      (call-with-curses
+        (lambda (screen colors? stop?)
          (let ((sessions '()) (read-at #f)
                (row-snapshot #f) (row-options #f) (cached-rows '()))
           (define (rows-for snapshot tree? cached? filter collapsed sort-name?)
@@ -448,7 +327,8 @@
                    (selected (selection-index rows selected))
                    (chosen (selected-node rows selected))
                   (logs (selected-log-lines snapshot chosen))
-                  (height (max 1 (terminal-rows))) (width (terminal-columns))
+                   (size (curses-size screen))
+                   (height (max 1 (car size))) (width (max 1 (cadr size)))
                   ;; Navigation still moves one row when the log fills the screen.
                   (capacity (max 1 (caddr (dashboard-layout height details? logs chosen))))
                    (offset (max 0 (min offset (max 0 (- (length rows) capacity))
@@ -458,36 +338,37 @@
                 (let ((path (and selected (field (list-ref rows selected) 'path))))
                   (set! rows (rows-for snapshot tree? cached? filter collapsed sort-name?))
                   (set! selected (selection-index rows path))))
-              (draw (render-dashboard snapshot sessions rows #:width width #:height height
+              (curses-draw screen
+                   (map (lambda (line) (cons (car line) (clean-text (cdr line))))
+                        (render-dashboard snapshot sessions rows #:width width #:height height
                                      #:selected selected #:offset offset #:filter filter
-                                     #:tree? tree? #:editing? editing? #:details? details? #:logs logs)
-                   (current-output-port) width)
-              (let ((keys (read-keys (current-input-port) refresh)) (quit? #f))
+                                     #:tree? tree? #:editing? editing? #:details? details? #:logs logs))
+                   colors?)
+              (let ((keys (curses-read-keys screen refresh)) (quit? #f))
                 (for-each
                  (lambda (key)
                    (unless quit?
                      (let* ((node (selected-node rows selected))
-                            (node-id (and node (field node 'id)))
-                            (navigation (navigation-key key)))
+                            (node-id (and node (field node 'id))))
                        (cond
-                        ((and (not editing?) (member key '("q" "Q" "\x1b[21~")))
+                        ((and (not editing?) (member key '("q" "Q" quit)))
                          (set! quit? #t))
                         (editing?
                          (cond
-                          ((member key '("\r" "\n" "\x1b")) (set! editing? #f))
-                          ((member key '("\x7f" "\b"))
+                          ((memq key '(enter escape)) (set! editing? #f))
+                          ((eq? key 'backspace)
                            (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
-                          ((and (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
+                          ((and (string? key) (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
                            (set! filter (string-append filter key))))
                          (rebuild!) (set! offset 0))
                         (else
                          (cond
-                          ((eq? navigation 'down) (set! selected (if selected (+ selected 1) 0)))
-                          ((eq? navigation 'up) (set! selected (max 0 (- (or selected 1) 1))))
-                          ((equal? key "\x1b[6~") (set! selected (+ (or selected 0) capacity)))
-                          ((equal? key "\x1b[5~") (set! selected (max 0 (- (or selected 0) capacity))))
-                          ((equal? key "\x1b") (set! selected #f))
-                          ((equal? key "\t")
+                          ((member key '("j" down)) (set! selected (if selected (+ selected 1) 0)))
+                          ((member key '("k" up)) (set! selected (max 0 (- (or selected 1) 1))))
+                          ((eq? key 'page-down) (set! selected (+ (or selected 0) capacity)))
+                          ((eq? key 'page-up) (set! selected (max 0 (- (or selected 0) capacity))))
+                          ((eq? key 'escape) (set! selected #f))
+                          ((eq? key 'next-session)
                            (let ((index (or (list-index (lambda (session) (equal? id (field session 'id))) sessions) 0)))
                              (when (pair? sessions)
                                (set! snapshot (list-ref sessions (modulo (+ index 1) (length sessions))))
@@ -497,10 +378,10 @@
                           ((equal? key "t") (set! tree? (not tree?)) (rebuild!))
                           ((equal? key "a") (set! cached? (not cached?)) (rebuild!))
                           ((equal? key "s") (set! sort-name? (not sort-name?)) (rebuild!))
-                          ((member key '("\r" "\n")) (set! details? (not details?)))
-                          ((and node-id (member key '("\x1b[D" "\x1bOD")))
+                          ((eq? key 'enter) (set! details? (not details?)))
+                          ((and node-id (eq? key 'left))
                            (set! collapsed (cons node-id collapsed)) (rebuild!))
-                          ((and node-id (member key '("\x1b[C" "\x1bOC")))
+                          ((and node-id (eq? key 'right))
                            (set! collapsed (delete node-id collapsed)) (rebuild!)))
                          (set! selected (selection-index rows selected)))))))
                  keys)
