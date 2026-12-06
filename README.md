@@ -22,25 +22,17 @@ Add this entry to your channels, alongside the Guix channel:
 ```
 
 Run `guix pull` after the implementation has been committed and published. The
-`.guix-channel` file selects `modules/`; channel installation compiles the Scheme
-modules and discovers `(guix extensions progress)`. Pin the channel commit for
-reproducible use.
-
-The interactive viewer uses **GNU Guile-Ncurses**. Install it with Guile so your
-profile supplies the Guile module search paths:
+channel builder compiles the `modules/` tree selected by `.guix-channel` and
+bundles **GNU Guile-Ncurses**, including its compiled modules and native library
+dependencies. Guix downloads or builds those dependencies automatically and
+exposes them through the channel's module search paths. After pulling, run:
 
 ```sh
-guix install guile guile-ncurses
+guix progress
 ```
 
-It can also be run in a temporary environment:
-
-```sh
-guix shell guile guile-ncurses -- guix progress
-```
-
-Recording commands and plain-text `--once` snapshots require only Guix. Ncurses
-is loaded when opening the interactive viewer; no daemon modification is needed.
+Ncurses is loaded when opening the interactive viewer. Recording commands and
+plain-text `--once` snapshots do not load it; no daemon modification is needed.
 
 ## Commands
 
@@ -193,6 +185,11 @@ store use without a command notifier, including calls inside a script loader.
 Original bindings are restored when the command unwinds. Exec adapters
 preserve session handoffs and do not mistake forked helpers for the main client.
 
+`build-aux/build-self.scm` is the channel self-build entry point. It uses Guix's
+channel compiler, then creates a union of the extension and Guile-Ncurses outputs.
+The resulting channel supplies both Scheme and compiled module trees, and store
+references retain the native dependency closure.
+
 This is client-side instrumentation, not a global daemon dashboard: commands
 started without progress are not listed. Standard build/package/system helpers
 are covered; a custom extension that replaces both notification and status
@@ -214,12 +211,13 @@ Inside that environment:
 
 ```sh
 # Run the checkout's viewer, even if a channel version is installed.
-guix repl -L modules -c '(use-modules (guix-progress tui)) (run-viewer)'
+guix repl -L modules examples/viewer.scm
 
 make check        # Compile channel modules, checking unbound-variable warnings.
 make unit         # Session, event, tree, rendering and handoff tests.
 make integration  # Actual daemon builds and pseudo-terminal interaction.
 make test         # Unit + integration.
+guix repl tests/channel.scm  # Build the channel and a temporary pull-style profile.
 ```
 
 Integration tests require Python 3, `pyte`, Guile-Ncurses and a reachable Guix
@@ -233,6 +231,9 @@ modules even when another version of the channel is installed.
 Log tests cover live updates, quiet builds, parallel job attribution, bounded
 tails, cleared selections, child output, split UTF-8, binary forwarding, and
 historical compressed logs.
+The channel installation test uses Guix's channel self-build dispatch, verifies
+the Guile-Ncurses store references, and starts the viewer in a temporary profile
+with an empty home and no ambient Guile module or extension paths.
 Fresh test-only package versions make cache hits independent of prior runs.
 
 ## License

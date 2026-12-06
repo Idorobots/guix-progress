@@ -116,12 +116,12 @@ class Integration(unittest.TestCase):
             time.sleep(0.05)
         self.fail("timed out waiting for live state")
 
-    def open_tui(self, columns=130, rows=30, env=None, command=("progress",)):
+    def open_tui(self, columns=130, rows=30, env=None, command=("progress",), guix=None):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         original = termios.tcgetattr(slave)
         process = subprocess.Popen(
-            [GUIX, *command], cwd=ROOT, env=env or self.env,
+            [guix or GUIX, *command], cwd=ROOT, env=env or self.env,
             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
         )
         self.addCleanup(self.cleanup_process, process)
@@ -660,6 +660,43 @@ class Integration(unittest.TestCase):
             self.assertNotIn("log-09", "\n".join(lines))
         os.write(master, b"q")
         self.wait_tui(viewer, master)
+
+
+    def test_24_channel_bundles_ncurses_without_a_user_installation(self):
+        build = self.run_guix("repl", "tests/channel.scm")
+        channel, profile = build.stdout.strip().splitlines()[-2:]
+        for suffix in ("share/guile/site/3.0/guix/extensions/progress.scm",
+                       "lib/guile/3.0/site-ccache/guix/extensions/progress.go",
+                       "share/guile/site/3.0/ncurses/curses.scm",
+                       "lib/guile/3.0/site-ccache/ncurses/curses.go",
+                       "lib/guile/3.0/libguile-ncurses.so"):
+            self.assertTrue((Path(channel) / suffix).exists(), suffix)
+        references = self.run_guix("gc", "--references", channel).stdout
+        self.assertIn("-guile-ncurses-", references)
+
+        home = Path(self.temporary.name) / "channel-user"
+        home.mkdir()
+        # No GUILE_LOAD_PATH, GUILE_LOAD_COMPILED_PATH, extension override,
+        # dev manifest, existing user profile, or separately installed library.
+        env = {"HOME": str(home), "PATH": os.defpath, "LANG": "C.UTF-8",
+               "TERM": "xterm-256color", "GUIX_PROGRESS_STATE_DIRECTORY": str(home / "state")}
+        guix = str(Path(profile) / "bin/guix")
+        result = subprocess.run(
+            [guix, "repl", "tests/fixtures/channel-runtime.scm"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("channel-runtime-ok", result.stdout)
+        self.assertIn(channel + "/share/guile/site/3.0/ncurses/curses.scm", result.stdout)
+        self.assertIn(channel + "/lib/guile/3.0/site-ccache/ncurses/curses.go", result.stdout)
+
+        viewer, master, slave, original = self.open_tui(env=env, guix=guix)
+        lines = self.read_frame(viewer, master)
+        self.assertIn("No recorded sessions", "\n".join(lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
 
 
 if __name__ == "__main__":
