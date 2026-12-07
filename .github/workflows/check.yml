@@ -1,0 +1,51 @@
+name: Progress checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: progress-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GUILE_AUTO_COMPILE: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Guix
+        uses: PromyLOPh/guix-install-action@40615e98e5c16a451aec10fe01c214ed07cbaa77 # v1
+        with:
+          pullAfterInstall: false
+      - name: Generate the exact-commit CI channel list
+        run: |
+          # Guix fetches branch refs, so expose PR merge commits from detached HEAD.
+          git update-ref refs/heads/guix-ci "$GITHUB_SHA"
+          guix repl ci/channels.scm > channels-ci.scm
+      - name: Bootstrap pinned Guix and this exact channel commit
+        run: guix time-machine -C channels-ci.scm -- describe -f channels
+      - name: Compile channel modules
+        run: make check GUIX='guix time-machine -C channels-ci.scm --'
+      - name: Run unit tests
+        run: make unit GUIX='guix time-machine -C channels-ci.scm --'
+      - name: Run integration tests
+        run: |
+          cat > ci/guix <<EOF
+          #!/bin/sh
+          exec guix time-machine -C "$GITHUB_WORKSPACE/channels-ci.scm" -- "\$@"
+          EOF
+          chmod +x ci/guix
+          guix time-machine -C channels-ci.scm -- \
+            shell -m manifest.scm -- \
+            make integration GUIX="$GITHUB_WORKSPACE/ci/guix"
