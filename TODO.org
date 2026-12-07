@@ -1,0 +1,70 @@
+* DONE Header reorg
+:LOGBOOK:
+- State "DONE"       from              [2026-12-07 Mon 23:51]
+:END:
+- Show the command being built in the second line. It should be followed by an empty line and the remaining header information.
+- Show the system information of the builder system
+- Show glances-like usage bars for CPU and memory.
+- Color-code load average values (like in glances).
+- Show the remaining values grouped into columns to the right of the usage bars.
+- Remove the "TREE  Filter:    Rows 1-49/121   [shared] = another DAG edge" from the header.
+- The build stats will be moved to the main content area as a dedicated column.
+
+* DONE Main area
+:LOGBOOK:
+- State "DONE"       from              [2026-12-07 Mon 23:51]
+:END:
+- Move the build stats (build counts, substitution counts, stage, etc) to a dedicated column that is on the main area.
+- The main area sholud be split into two columns - the left column contains build stats and the right column the state/build system/time/phase/derivation table. (Draw inspiration from glances.)
+- When a subtree is folded it should be marked with a `[+]` marker next to the derivation name.
+
+* DONE Footer
+:LOGBOOK:
+- State "DONE"       from              [2026-12-07 Mon 23:51]
+:END:
+- The current filter and row count should be shown on the very bottom line of the output. To the right of the key bindings.
+- There's no need to explain the `[shared]` or `[+]` markers.
+- When a derivation is selected, show a larger footer section above the final line containing the additional info.
+
+* DONE Build logs
+:LOGBOOK:
+- State "DONE"       from              [2026-12-05 Sat 23:20]
+:END:
+- Show most recent command log at the bottom of the TUI (like in glances).
+- When a derivation is selected, show logs of that derivation only.
+
+* DONE Bugs
+:LOGBOOK:
+- State "DONE"       from              [2026-12-07 Mon 21:13]
+:END:
+- When a build is cancelled, the session still keeps counting elapsed time.
+- Mouse-wheel scrolling is broken - works very slowly and lags behind input.
+- Selection loops when scrolling through a `[shared]` derivation.
+- Pressing escape when there's no command log available causes glitching header.
+- Derivation shows "No build output available yet" even though command logs show its building.
+* Archived sessions
+- Tab should not cycle through all sessions but just active ones. There should be a separate session browser enterable with `--session`. `guix progress` should support `--list-sessions` that shows the date, session ID and command that was run.
+- The session counter should show the session index out of all the active sessions, not all sessions recorded. It should be moved back into the blue title line, after the "GUIX PROGRESS" text - `GUIX PROGRESS - 1/3 - session_id`
+- If there are no active sessions show a selection list for the past sessions. Upon selection, the user is taken to the usual TUI session (as if calling the extension with `--session`)
+- Automatically pick up new sessions when they appear. Focus should remain on the currently selected session.
+- When a session completes, keep it "active" until the TUI is closed, so that the user can spawn multiple progress sessions and switch between them to compare results even if some of them finish faster.
+
+* DONE Sorting
+:LOGBOOK:
+- State "DONE"       from              [2026-12-07 Mon 22:01]
+:END:
+When not showing a tree of derivations, show the currently built derivation at the very top, followed by the pending derivations, ordered by the building order (next built is next on the list), followed by all the built derivations (also in build order).
+
+* Bugs
+- Last phase keeps displaying after a derivation is successfully built. It should switch to "finished" when build is done or breaks.
+- Why are there multiple spaces after "SELECTED DERIVATION"? Use one space to separate the title from the derivation name.
+- When there are multiple outputs shown in the SELECTED DERIVATION section they should wrap around so they all remain visible.
+- Log lines should wrap around to fit in the BUILD LOG or COMMAND LOG box. The visual 10 lines max should be enforced after wrapping to fit the screen width.
+
+* Web Server
+* DONE Text selection
+:LOGBOOK:
+- State "DONE"       from              [2026-12-08 Tue 00:13]
+:END:
+I'd like to be able to select text in the TUI. Currently that's not possible. Can you make that possible?
+* CI pipeline
