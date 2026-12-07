@@ -62,6 +62,55 @@
    (derivation-rows graph #:tree? #f) shared-path))
 (test-equal "flat view deduplicates derivations" 4
   (length (derivation-rows graph #:tree? #f)))
+(define (ordered-node id state order . fields)
+  (fold (lambda (entry result) (put-field result (car entry) (cdr entry)))
+        (put-field (put-field (put-field (node id '()) 'state state)
+                              'order order)
+                   'started 1000)
+        fields))
+(define ordered-graph
+  `((roots . ())
+    (nodes . ,(list (ordered-node "built-early" 'succeeded 2 '(phase . "build"))
+                    (ordered-node "pending-next" 'pending 1 '(phase . "configure"))
+                    (ordered-node "built-late" 'succeeded 5 '(phase . "install"))
+                    (ordered-node "building" 'building 4 '(phase . "check"))
+                    (ordered-node "pending-later" 'pending 3 '(phase . "configure"))))))
+(define* (row-ids graph #:key (tree? #f) sort-key)
+  (map (lambda (row) (field (field row 'node) 'id))
+       (derivation-rows graph #:tree? tree? #:sort-key sort-key)))
+(test-equal "flat view lists active, pending, then built work in build order"
+  '("building" "pending-next" "pending-later" "built-early" "built-late")
+  (row-ids ordered-graph))
+(test-equal "state sort uses state priority"
+  '("building" "pending-later" "pending-next" "built-early" "built-late")
+  (row-ids ordered-graph #:sort-key 'state))
+(test-equal "phase sort orders by the phase column"
+  '("built-early" "building" "pending-later" "pending-next" "built-late")
+  (row-ids ordered-graph #:sort-key 'phase))
+(test-equal "derivation sort orders by name"
+  '("building" "built-early" "built-late" "pending-later" "pending-next")
+  (row-ids ordered-graph #:sort-key 'derivation))
+(define time-graph
+  `((roots . ())
+    (nodes . ,(list (ordered-node "slow" 'succeeded 1 '(started . 1000) '(ended . 1400))
+                    (ordered-node "fast" 'succeeded 2 '(started . 1000) '(ended . 1100))
+                    (ordered-node "active" 'building 3 '(started . 1000))))))
+(test-equal "time sort orders by elapsed time and puts unfinished work last"
+  '("fast" "slow" "active")
+  (row-ids time-graph #:sort-key 'time))
+(define system-graph
+  `((roots . ())
+    (nodes . ,(list (ordered-node "x" 'pending 1 '(system . "aarch64-linux"))
+                    (ordered-node "y" 'pending 2 '(system . "x86_64-linux"))))))
+(test-equal "system sort orders by build system"
+  '("x" "y")
+  (row-ids system-graph #:sort-key 'system))
+(let ((line ((@@ (guix-progress tui) column-header-line) 'phase)))
+  (test-equal "column header marks the sorted column" '(columns 40 45) (car line))
+  (test-equal "column header labels keep their alignment"
+    " STATE         BUILD SYSTEM     TIME    PHASE          DERIVATION" (cdr line)))
+(test-equal "unsorted column header is plain"
+  'columns (car ((@@ (guix-progress tui) column-header-line) #f)))
 (test-equal "filter retains dependency ancestors" '("root" "left")
   (map (lambda (row) (field (field row 'node) 'id))
        (derivation-rows graph #:filter "left")))

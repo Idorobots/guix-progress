@@ -20,7 +20,7 @@
    has-colors? start-color! use-default-colors init-pair! attr-set!
    erase addstr noutrefresh doupdate getmaxyx getch timeout!
    mousemask mouseinterval getmouse def-prog-mode reset-prog-mode clearok!
-   A_NORMAL A_BOLD A_DIM A_REVERSE
+   A_NORMAL A_BOLD A_DIM A_REVERSE A_UNDERLINE
    COLOR_WHITE COLOR_BLACK COLOR_BLUE COLOR_CYAN COLOR_GREEN COLOR_RED
    BUTTON4_PRESSED BUTTON5_PRESSED
    KEY_UP KEY_DOWN KEY_LEFT KEY_RIGHT KEY_PPAGE KEY_NPAGE KEY_BACKSPACE
@@ -64,9 +64,21 @@
     (erase screen)
     (for-each
      (lambda (line row)
-       (let ((style (style-attributes (car line) colors?)))
-         (attr-set! screen (car style) (cdr style))
-         (addstr screen (fit-cells (cdr line) (max 0 (- width 1))) #:y row #:x 0)))
+       (let* ((style (car line)) (text (cdr line))
+              (line-width (max 0 (- width 1))))
+         (if (and (pair? style) (eq? (car style) 'columns))
+             (let* ((base (style-attributes 'columns colors?))
+                    (attrs (car base))
+                    (text (fit-cells text line-width))
+                    (start (max 0 (min (cadr style) (string-length text))))
+                    (end (max start (min (caddr style) (string-length text)))))
+               (attr-set! screen attrs (cdr base))
+               (addstr screen text #:y row #:x 0)
+               (attr-set! screen (logior attrs A_BOLD A_UNDERLINE) (cdr base))
+               (addstr screen (substring text start end) #:y row #:x start))
+             (let ((attributes (style-attributes style colors?)))
+               (attr-set! screen (car attributes) (cdr attributes))
+               (addstr screen (fit-cells text line-width) #:y row #:x 0)))))
      (take lines (min height (length lines))) (iota (min height (length lines))))
     (attr-set! screen A_NORMAL 0)
     ;; Change the virtual screen first, then let ncurses diff it against the

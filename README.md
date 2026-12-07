@@ -89,10 +89,21 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | Page up / down | Move by a screen |
 | Left / right | Collapse / expand the selected tree node |
 | `/`, then text | Filter names, hashes or states; Enter/Escape finishes editing |
-| `t` | Toggle dependency tree / flat list |
-| `s` | Toggle state-priority / name sorting |
+| `T` | Toggle dependency tree / flat list |
+| `s` | Sort by state; press again to restore the default order |
+| `b` | Sort by build system; press again to restore the default order |
+| `t` | Sort by elapsed time; press again to restore the default order |
+| `p` | Sort by phase; press again to restore the default order |
+| `d` | Sort by derivation name; press again to restore the default order |
 | `a` | Show / hide recorded cached roots |
 | Enter | Show / hide selected derivation details |
+
+Only one sort criterion is active at a time. Pressing a different sort key
+switches criteria, while pressing the active key turns sorting off and returns
+to the default ordering. The active criterion is underlined in the column
+heading. In the flat list the default order is the current build first, then
+pending work in the order the daemon will build it, then completed work in
+build order.
 
 The default session is the newest live session, or the newest recorded session
 when none is running.
@@ -107,9 +118,9 @@ the default 25 ms Escape-key disambiguation delay.
 The TUI starts with no derivation selected and follows the command log. Selecting
 a derivation switches the bottom pane to its state, current phase and output list,
 then an empty separator line and **up to ten recent build-log lines**, refreshed
-as new output arrives. The selection follows the derivation identity when state
-sorting changes the row order, including the specific occurrence of a shared
-dependency in the tree.
+as new output arrives. The selection follows the derivation identity when sorting
+or live state changes the row order, including the specific occurrence of a
+shared dependency in the tree.
 
 With no derivation selected, the pane shows the **last ten lines of the wrapped
 command's combined stdout/stderr**, including output from child processes.

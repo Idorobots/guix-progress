@@ -20,16 +20,30 @@
   (derivation-name drv))
 
 (define (record-plan! session inputs builds downloads)
+  ;; Plans arrive in topological build order.  Remember that order so a later
+  ;; flat view can list pending work in the sequence the daemon will build it.
+  (define next-order
+    (fold (lambda (node next)
+            (let ((order (field node 'order)))
+              (if order (max next (+ 1 order)) next)))
+          0 (session-nodes session)))
+  (define (take-order!)
+    (let ((order next-order))
+      (set! next-order (+ 1 next-order))
+      order))
   (define (register-drv! drv kind state outputs)
     (let* ((id (derivation-file-name drv))
-           (old (session-node session id)))
-      (session-update-node!
-       session id
-       `((name . ,(drv-name drv)) (system . ,(derivation-system drv))
-         (kind . ,kind) (state . ,(if (and old (eq? kind 'cached))
-                                     (field old 'state) state))
-         (outputs . ,(delete-duplicates
-                      (append outputs (if old (field old 'outputs '()) '()))))))))
+           (old (session-node session id))
+           (changes
+            `((name . ,(drv-name drv)) (system . ,(derivation-system drv))
+              (kind . ,kind) (state . ,(if (and old (eq? kind 'cached))
+                                          (field old 'state) state))
+              (outputs . ,(delete-duplicates
+                           (append outputs (if old (field old 'outputs '()) '())))))))
+      (when (and (eq? kind 'build)
+                 (not (and old (field old 'order))))
+        (set! changes (acons 'order (take-order!) changes)))
+      (session-update-node! session id changes)))
   (session-update! session 'stage 'building)
   (for-each
    (lambda (drv)

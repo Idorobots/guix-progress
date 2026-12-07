@@ -250,7 +250,7 @@ class Integration(unittest.TestCase):
 
             os.write(master, b"/progress-test-left\r")
             self.read_until(viewer, master, b"progress-test-left")
-            os.write(master, b"\x1bOD\x1bOCtsajk\r")
+            os.write(master, b"\x1bOD\x1bOCTsajk\r")
             self.resize_tui(viewer, master, slave, columns=40, rows=8)
             self.read_until(viewer, master, b"Resize the terminal")
             self.resize_tui(viewer, master, slave, columns=130, rows=30)
@@ -269,6 +269,8 @@ class Integration(unittest.TestCase):
             self.assertIn("(status . succeeded)", data)
             self.assertEqual(data.count("(state . succeeded)"), 4)
             self.assertNotIn("(state . pending)", data)
+            self.assertIn("(order . 0)", data)
+            self.assertIn("(order . 3)", data)
             self.assertIn("(phase . generate)", data)
             journal = snapshot.with_name("events.scm").read_text()
             self.assertEqual(journal.count(" build-started "), 4)
@@ -399,6 +401,20 @@ class Integration(unittest.TestCase):
     def test_20_ncurses_keys_filter_and_details(self):
         env = self.recording_env("ncurses-keys", {f"job-{i:03}": [] for i in range(50)})
         viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master)
+
+        os.write(master, b"s")
+        self.read_frame(viewer, master)
+        screen = self.terminals[master][0]
+        header = next(
+            row for row in screen.buffer.values()
+            if "STATE" in "".join(cell.data for _, cell in sorted(row.items()))
+        )
+        bold = [x for x, cell in sorted(header.items()) if cell.bold]
+        underlined = [x for x, cell in sorted(header.items()) if cell.underscore]
+        self.assertEqual(bold, underlined)
+        self.assertEqual(bold, [1, 2, 3, 4, 5])
+        os.write(master, b"s")
         self.read_frame(viewer, master)
 
         def selected(name):
