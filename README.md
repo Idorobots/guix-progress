@@ -110,22 +110,41 @@ when none is running.
 
 The viewer uses ncurses for terminfo-based keyboard and mouse decoding, buffered
 screen updates, colors, Unicode cell widths and terminal resizing. Monochrome
-terminals use reverse video for selection and headings. `ESCDELAY` can override
-the default 25 ms Escape-key disambiguation delay.
+terminals use reverse video for selection. `ESCDELAY` can override the default
+25 ms Escape-key disambiguation delay.
+
+### Dashboard layout
+
+The first header line identifies the session. The command being recorded
+follows on the second line and wraps to the terminal width. Below the blank
+separator, CPU, memory, and a 15-minute load bar (normalised by CPU count, like
+Glances) are shown with the host system details and IP on the CPU line, the
+session count on the memory line, and the elapsed time plus clock on the load
+line. The result is shown under the stage in the statistics column.
+
+Build and substitution totals occupy a dedicated left column beside the
+derivation table. The table takes the remaining width; on terminals narrower
+than 90 columns the statistics column is hidden so the table stays usable. The
+derivation list is clipped to the available rows and scrolls normally. Folded
+tree nodes are marked with `[+]`.
 
 ### Live log pane
 
 The TUI starts with no derivation selected and follows the command log. Selecting
-a derivation switches the bottom pane to its state, current phase and output list,
-then an empty separator line and **up to ten recent build-log lines**, refreshed
-as new output arrives. The selection follows the derivation identity when sorting
-or live state changes the row order, including the specific occurrence of a
-shared dependency in the tree.
+a derivation switches the bottom pane to its build log, refreshed as new output
+arrives. The selection follows the derivation identity when sorting or live state
+changes the row order, including the specific occurrence of a shared dependency
+in the tree.
 
 With no derivation selected, the pane shows the **last ten lines of the wrapped
 command's combined stdout/stderr**, including output from child processes.
 Press Escape to switch to that view; selecting a row switches back to its build
 log. Commands with no derivations show command output automatically.
+
+When a derivation is selected, a footer at the bottom shows its full path,
+state, and outputs (or error), followed by its build log. The build-log heading
+names the full log file when known. Press Enter to hide or show the additional
+details.
 
 ## What the numbers mean
 
@@ -142,8 +161,9 @@ log. Commands with no derivations show command output automatically.
 - **Cached** roots are retained when the request exposes them. Guix may filter
   already-valid requests before notification; this is not an inventory of every
   cached package or its historical build dependencies.
-- Dependencies are a DAG. Repeated tree edges are marked **[shared]**; counts and
-  the flat list still include each work identity only once.
+- Dependencies are a DAG. Repeated tree edges are marked **[shared]** and folded
+  subtrees are marked **[+]**; counts and the flat list still include each work
+  identity only once.
 - The system column is the **build machine** from the derivation/event. An
   x86_64 build may be cross-compiling ARM output.
 - Compile percentages, when available, describe the current build phase.

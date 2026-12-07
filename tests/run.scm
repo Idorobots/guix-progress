@@ -106,11 +106,18 @@
   '("x" "y")
   (row-ids system-graph #:sort-key 'system))
 (let ((line ((@@ (guix-progress tui) column-header-line) 'phase)))
-  (test-equal "column header marks the sorted column" '(columns 40 45) (car line))
+  (test-equal "column header marks the sorted column"
+    '(columns (40 45 column-sorted)) (car line))
   (test-equal "column header labels keep their alignment"
     " STATE         BUILD SYSTEM     TIME    PHASE          DERIVATION" (cdr line)))
 (test-equal "unsorted column header is plain"
   'columns (car ((@@ (guix-progress tui) column-header-line) #f)))
+(test-assert "derivation header carries the active filter"
+  (string-suffix? "DERIVATION (filter: left)"
+                  (cdr ((@@ (guix-progress tui) column-header-line) #f "left"))))
+(test-assert "an empty filter adds no header suffix"
+  (string-suffix? "DERIVATION"
+                  (cdr ((@@ (guix-progress tui) column-header-line) #f ""))))
 (test-equal "filter retains dependency ancestors" '("root" "left")
   (map (lambda (row) (field (field row 'node) 'id))
        (derivation-rows graph #:filter "left")))
@@ -135,6 +142,12 @@
 (define log-text
   (string-concatenate (map (lambda (n) (format #f "test-log-~2,'0d\n" n)) (iota 20))))
 (define log-state (tail-feed '() log-text))
+(define (line-has-style? line styles)
+  (let ((style (car line)))
+    (if (pair? style)
+        (or (memq (car style) styles)
+            (any (lambda (span) (memq (caddr span) styles)) (cdr style)))
+        (memq style styles))))
 (test-equal "log tail retains the most recent ten lines"
   (map (lambda (n) (format #f "test-log-~2,'0d" n)) (iota 10 10))
   (tail-lines log-state))
@@ -154,20 +167,60 @@
   (render-dashboard graph '() rows #:height 40 #:selected 0 #:logs (tail-lines log-state)))
 (test-equal "bottom pane displays at most ten log lines" 10
   (count (lambda (line) (eq? (car line) 'log)) log-screen))
-(let ((output-row (list-index (lambda (line) (string-prefix? " Outputs:" (cdr line))) log-screen)))
-  (test-equal "one blank line separates outputs from the build log" '(normal . "")
-    (list-ref log-screen (+ 1 output-row)))
-  (test-equal "build log follows the blank separator" (+ 2 output-row)
-    (list-index (lambda (line) (eq? (car line) 'log)) log-screen)))
-(test-equal "selected derivation has only one pane heading" 1
+(let ((first-log (list-index (lambda (line) (eq? (car line) 'log)) log-screen))
+      (selected-row (list-index (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION"))
+                                log-screen))
+      (output-row (list-index (lambda (line) (string-prefix? " Outputs:" (cdr line)))
+                              log-screen)))
+  (test-assert "selected details form a footer before the build log"
+    (and first-log selected-row (< selected-row first-log)))
+  (test-assert "selected footer retains outputs"
+    (and selected-row output-row (< selected-row output-row)
+         (< output-row first-log))))
+(test-equal "selected derivation has only one footer heading" 1
   (count (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION")) log-screen))
-(test-assert "selected log has no separate build-log heading"
-  (not (any (lambda (line) (string-contains (cdr line) "BUILD LOG")) log-screen)))
+(test-assert "selected derivation name is in the selected heading"
+  (any (lambda (line) (and (string-contains (cdr line) "SELECTED DERIVATION")
+                           (string-contains (cdr line) "root")))
+       log-screen))
+(test-equal "build log heading carries no derivation name" " BUILD LOG"
+  (cdr (find (lambda (line) (string-contains (cdr line) "BUILD LOG")) log-screen)))
+(let* ((logged (put-field (node "logged" '()) 'log "/tmp/full-build.log"))
+       (logged-graph `((roots . ("logged"))
+                       (nodes . (,logged))))
+       (logged-screen (render-dashboard logged-graph '() (derivation-rows logged-graph)
+                                       #:height 24 #:selected 0)))
+  (test-equal "build log heading names the full log file"
+    " BUILD LOG /tmp/full-build.log"
+    (cdr (find (lambda (line) (string-contains (cdr line) "BUILD LOG"))
+               logged-screen))))
+(let ((log-heading (list-index (lambda (line) (string-contains (cdr line) "BUILD LOG"))
+                                     log-screen)))
+  (test-equal "blank line separates selected details from the build log" '(normal . "")
+    (list-ref log-screen (- log-heading 1))))
+(test-assert "selected section orders path, state, then outputs"
+  (let ((path (list-index (lambda (line) (equal? (cdr line) " root"))
+                          log-screen))
+        (state (list-index (lambda (line) (string-contains (cdr line) " State: pending"))
+                           log-screen))
+        (outputs (list-index (lambda (line) (string-contains (cdr line) " Outputs:"))
+                             log-screen)))
+    (and path state outputs (< path state outputs))))
+(test-assert "selected section no longer shows a phase"
+  (not (any (lambda (line) (string-contains (cdr line) "Phase:")) log-screen)))
+(test-assert "selected log has a build-log heading"
+  (any (lambda (line) (and (eq? (car line) 'section)
+                           (string-contains (cdr line) "BUILD LOG")))
+       log-screen))
+(let ((stage-row (find (lambda (line) (string-contains (cdr line) "Stage"))
+                        log-screen)))
+  (test-assert "Stage label stays bold in the rendered row"
+    (line-has-style? stage-row '(section))))
 (test-assert "cleared selection displays command output"
   (any (lambda (line) (string-contains (cdr line) "COMMAND LOG"))
        (render-dashboard graph '() rows #:selected #f #:logs '("command line"))))
 (test-equal "no row stays highlighted after clearing selection" 0
-  (count (lambda (line) (eq? (car line) 'selected))
+  (count (lambda (line) (line-has-style? line '(selected)))
          (render-dashboard graph '() rows #:selected #f)))
 (let ((screen (render-dashboard graph '() rows #:logs '("command line"))))
   (test-assert "dashboard defaults to the command log with no derivation selected"
@@ -177,22 +230,23 @@
   `((nodes . ,(map (lambda (n) (node (format #f "job-~a" n) '())) (iota 40)))))
 (define busy-rows (derivation-rows busy-graph))
 (define (visible-derivations screen)
-  (count (lambda (line) (memq (car line) '(selected pending))) screen))
+  (count (lambda (line) (line-has-style? line '(selected pending))) screen))
 (for-each
- (lambda (height)
-   (let ((screen (render-dashboard busy-graph '() busy-rows #:height height #:selected 0
-                                   #:logs (tail-lines log-state)))
-         (command-screen (render-dashboard busy-graph '() busy-rows #:height height
-                                           #:selected #f #:logs (tail-lines log-state))))
-     (test-equal (format #f "all ten build log lines take priority at height ~a" height)
-       10 (count (lambda (line) (eq? (car line) 'log)) screen))
-     (test-equal (format #f "all ten command log lines take priority at height ~a" height)
-       10 (count (lambda (line) (eq? (car line) 'log)) command-screen))
-     (test-assert (format #f "log and derivation panes fit height ~a" height)
-       (and (= height (length screen)) (= height (length command-screen))
-            (or (= height 14) (> (visible-derivations screen) 0))
-            (> (visible-derivations command-screen) 0)))))
- '(14 15 18 24 30))
+ (lambda (case)
+   (let ((height (car case)) (selected-logs (cadr case)) (command-logs (caddr case)))
+     (let ((screen (render-dashboard busy-graph '() busy-rows #:height height #:selected 0
+                                     #:logs (tail-lines log-state)))
+           (command-screen (render-dashboard busy-graph '() busy-rows #:height height
+                                             #:selected #f #:logs (tail-lines log-state))))
+       (test-equal (format #f "build log lines fit height ~a" height)
+         selected-logs (count (lambda (line) (eq? (car line) 'log)) screen))
+       (test-equal (format #f "command log lines fit height ~a" height)
+         command-logs (count (lambda (line) (eq? (car line) 'log)) command-screen))
+       (test-assert (format #f "log and derivation panes fit height ~a" height)
+         (and (= height (length screen)) (= height (length command-screen))
+              (or (= height 14) (> (visible-derivations screen) 0))
+              (> (visible-derivations command-screen) 0))))))
+ '((14 0 4) (15 0 5) (18 3 8) (24 9 10) (30 10 10)))
 (let* ((logs (tail-lines log-state))
        (full (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs logs))
        (short (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs (take logs 3))))
@@ -204,9 +258,86 @@
                                 #:logs (tail-lines log-state))))
   (test-assert "hiding details retains the selected derivation heading"
     (any (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION")) screen))
-  (test-equal "hiding details retains all ten log lines" 10
+  (test-equal "hiding details leaves log room" 2
     (count (lambda (line) (eq? (car line) 'log)) screen)))
 
+(let* ((system '((cpu . 40.0) (memory . 60.0) (load . (1.0 2.0 3.0))
+                  (cores . 4) (hostname . "host") (sysname . "Linux")
+                  (release . "6.12") (machine . "x86_64")
+                  (ip . "192.0.2.1")))
+       (screen (render-dashboard graph '() rows #:width 130 #:height 24
+                                 #:filter "left" #:system system)))
+  (test-assert "header shows builder system and IP"
+    (any (lambda (line) (and (string-contains (cdr line) "host - Linux 6.12 x86_64")
+                             (string-contains (cdr line) "IP 192.0.2.1")))
+         screen))
+  (test-assert "filter moves into the derivation header"
+    (any (lambda (line) (string-contains (cdr line) "DERIVATION (filter: left)")) screen))
+  (test-assert "CPU, memory and load bars are rendered"
+    (every (lambda (label)
+             (any (lambda (line) (and (string-prefix? (string-append " " label)
+                                                      (cdr line))
+                                      (string-contains (cdr line) "[")))
+                  screen))
+           '("CPU" "MEM" "LOAD")))
+  (test-equal "blank line follows the load bar" '(normal . "")
+    (list-ref screen 6))
+  (test-assert "load line does not show a core count"
+    (not (any (lambda (line) (string-contains (cdr line) "cores")) screen)))
+  (test-assert "build stats occupy the main content"
+    (and (any (lambda (line) (string-contains (cdr line) "Builds")) screen)
+         (any (lambda (line) (string-contains (cdr line) "Substitutes")) screen)))
+  (test-assert "footer no longer carries filter or row counts"
+    (not (any (lambda (line) (or (string-contains (cdr line) "Rows ")
+                                 (string-contains (cdr line) "Filter:")))
+              (take-right screen 1)))))
+(let ((bars (@@ (guix-progress tui) bar-text))
+      (metric-style (@@ (guix-progress tui) metric-style)))
+  (test-equal "usage bars keep a fixed width" 44 (string-length (bars 50)))
+  (test-assert "overloaded bars cap their fill but show the value"
+    (string-contains (bars 250) ">100%"))
+  (test-equal "metric colours follow glances thresholds" '(ok careful warning critical)
+    (map (lambda (value) (metric-style value 50 70 90)) '(10 60 80 95)))
+  (test-equal "load uses its own thresholds" '(ok careful warning critical)
+    (map (lambda (value) (metric-style value 70 100 500)) '(50 80 150 600))))
+(let* ((stats ((@@ (guix-progress tui) stats-lines)
+               '((stage . building))
+               '((total . 10) (building . 1) (pending . 2) (succeeded . 3)
+                 (failed . 1) (available . 4) (blocked . 0) (cancelled . 0))
+               '((total . 5) (substituting . 1) (substituted . 2) (failed . 1))))
+       (substitutes (list-index (lambda (line) (string-contains (cdr line) "Substitutes"))
+                                stats))
+       (stage (list-index (lambda (line) (string-contains (cdr line) "Stage")) stats))
+       (stage-line (list-ref stats stage))
+       (succeeded (find (lambda (line) (string-contains (cdr line) "succeeded")) stats))
+       (failed (find (lambda (line) (string-contains (cdr line) "failed")) stats)))
+  (test-equal "Stage sits above Builds" 0 stage)
+  (test-assert "Stage label is bold" (line-has-style? stage-line '(section)))
+  (test-equal "only the Stage label carries bold styling"
+    (list (list 0 6 'section)) (cdr (car stage-line)))
+  (test-assert "Stage name is right aligned"
+    (and (= 34 (string-length (cdr stage-line)))
+         (string-suffix? "building" (cdr stage-line))))
+  (test-assert "Result sits directly under Stage"
+    (string-contains (cdr (list-ref stats 1)) "Result"))
+  (test-assert "Result label is bold"
+    (line-has-style? (list-ref stats 1) '(section)))
+  (test-equal "blank line follows Result" '(normal . "")
+    (list-ref stats 2))
+  (test-equal "blank line follows Builds" '(normal . "")
+    (list-ref stats (- substitutes 1)))
+  (test-equal "blank line follows Substitutes" '(normal . "")
+    (list-ref stats (- (length stats) 1)))
+  (test-assert "succeeded value is green" (line-has-style? succeeded '(succeeded)))
+  (test-assert "failed value is red" (line-has-style? failed '(failed))))
+(test-equal "long commands wrap to the terminal width"
+  '(" alpha beta" " gamma")
+  ((@@ (guix-progress tui) wrapped-command)
+   '((command . ("alpha" "beta" "gamma"))) 12))
+(test-assert "folded subtrees are marked"
+  (any (lambda (line) (string-contains (cdr line) "root [+]"))
+       (render-dashboard graph '() (derivation-rows graph #:collapsed '("root"))
+                         #:height 24)))
 (session-update-node! session "same-hash" (node "same-hash" '()))
 (session-update-node! session "same-hash" '((phase . build)))
 (test-equal "repeated nodes do not inflate counts" 1
@@ -284,7 +415,7 @@
            (legacy (put-field legacy 'nodes (list old-node)))
            (screen (render-dashboard legacy (list legacy) (derivation-rows legacy))))
       (test-assert "old cancelled derivation timers use the recorded session end"
-        (any (lambda (line) (and (eq? (car line) 'cancelled)
+        (any (lambda (line) (and (line-has-style? line '(cancelled))
                                 (string-contains (cdr line) "0:20"))) screen))))
   (session-close! recording))
 

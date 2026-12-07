@@ -22,6 +22,7 @@
    mousemask mouseinterval getmouse def-prog-mode reset-prog-mode clearok!
    A_NORMAL A_BOLD A_DIM A_REVERSE A_UNDERLINE
    COLOR_WHITE COLOR_BLACK COLOR_BLUE COLOR_CYAN COLOR_GREEN COLOR_RED
+   COLOR_MAGENTA
    BUTTON4_PRESSED BUTTON5_PRESSED
    KEY_UP KEY_DOWN KEY_LEFT KEY_RIGHT KEY_PPAGE KEY_NPAGE KEY_BACKSPACE
    KEY_ENTER KEY_MOUSE KEY_RESIZE key-f)
@@ -43,15 +44,21 @@
 (define (style-attributes style colors?)
   (cons (case style
           ((title) (logior A_BOLD (if colors? A_NORMAL A_REVERSE)))
-          ((session columns footer selected) (if colors? A_NORMAL A_REVERSE))
+          ((selected) (if colors? A_NORMAL A_REVERSE))
+          ((column-sorted) (logior A_BOLD A_UNDERLINE
+                                   (if colors? A_NORMAL A_REVERSE)))
           ((builds building downloads substituting failed blocked cancelled lost) A_BOLD)
+          ((section) A_BOLD)
+          ((warning critical) (logior A_BOLD (if colors? A_NORMAL A_REVERSE)))
           ((cached available) A_DIM)
           (else A_NORMAL))
         (if colors?
             (case style
-              ((title) 1) ((session columns footer) 2) ((selected) 3)
-              ((builds building succeeded substituted) 4)
-              ((downloads substituting) 5) ((failed blocked cancelled lost) 6)
+              ((title) 1) ((selected) 3)
+              ((builds building succeeded substituted ok) 4)
+              ((downloads substituting) 5)
+              ((failed blocked cancelled lost critical) 6)
+              ((careful) 7) ((warning) 8)
               (else 0))
             0)))
 
@@ -66,16 +73,20 @@
      (lambda (line row)
        (let* ((style (car line)) (text (cdr line))
               (line-width (max 0 (- width 1))))
-         (if (and (pair? style) (eq? (car style) 'columns))
-             (let* ((base (style-attributes 'columns colors?))
-                    (attrs (car base))
-                    (text (fit-cells text line-width))
-                    (start (max 0 (min (cadr style) (string-length text))))
-                    (end (max start (min (caddr style) (string-length text)))))
-               (attr-set! screen attrs (cdr base))
+         (if (pair? style)
+             (let* ((base (style-attributes (car style) colors?))
+                    (text (fit-cells text line-width)))
+               (attr-set! screen (car base) (cdr base))
                (addstr screen text #:y row #:x 0)
-               (attr-set! screen (logior attrs A_BOLD A_UNDERLINE) (cdr base))
-               (addstr screen (substring text start end) #:y row #:x start))
+               (for-each
+                (lambda (span)
+                  (let* ((start (max 0 (min (car span) (string-length text))))
+                         (end (max start (min (cadr span) (string-length text))))
+                         (attributes (style-attributes (caddr span) colors?)))
+                    (when (< start end)
+                      (attr-set! screen (car attributes) (cdr attributes))
+                      (addstr screen (substring text start end) #:y row #:x start))))
+                (cdr style)))
              (let ((attributes (style-attributes style colors?)))
                (attr-set! screen (car attributes) (cdr attributes))
                (addstr screen (fit-cells text line-width) #:y row #:x 0)))))
@@ -163,7 +174,9 @@
             (init-pair! 3 COLOR_BLACK COLOR_GREEN)
             (init-pair! 4 COLOR_GREEN background)
             (init-pair! 5 COLOR_CYAN background)
-            (init-pair! 6 COLOR_RED background)))
+            (init-pair! 6 COLOR_RED background)
+            (init-pair! 7 COLOR_BLUE background)
+            (init-pair! 8 COLOR_MAGENTA background)))
         (mouse-on!)
         (for-each
          (lambda (signal)
