@@ -376,6 +376,18 @@
             (if (field row 'folded?) " [+]" "")
             (if (field row 'shared?) " [shared]" ""))))
 
+(define (coalesce-scroll keys)
+  ;; Terminals translate wheel notches into bursts of arrow keys when mouse
+  ;; reporting is off. Treat one burst as one scroll step.
+  (let loop ((keys keys) (last #f) (result '()))
+    (cond ((null? keys) (reverse result))
+          ((and (memq (car keys) '(up down)) (eq? (car keys) last))
+           (loop (cdr keys) last result))
+          (else
+           (loop (cdr keys)
+                 (and (memq (car keys) '(up down)) (car keys))
+                 (cons (car keys) result))))))
+
 (define (selected-node rows selected)
   (and (integer? selected) (<= 0 selected) (< selected (length rows))
        (field (list-ref rows selected) 'node)))
@@ -680,13 +692,14 @@
                 (let ((path (and selected (field (list-ref rows selected) 'path))))
                   (set! rows (rows-for snapshot tree? cached? filter collapsed sort-key))
                   (set! selected (selection-index rows path))))
-              (curses-draw screen
-                   (map (lambda (line) (cons (car line) (clean-text (cdr line))))
-                          (render-dashboard snapshot sessions rows #:width width #:height height
-                                       #:selected selected #:offset offset #:filter filter
-                                       #:tree? tree? #:editing? editing? #:details? details?
-                                       #:logs logs #:sort-key sort-key #:system system))
-                   colors?)
+              (define (dashboard-lines line-count)
+                (map (lambda (line) (cons (car line) (clean-text (cdr line))))
+                     (render-dashboard snapshot sessions rows #:width width
+                                       #:height line-count #:selected selected
+                                       #:offset offset #:filter filter #:tree? tree?
+                                       #:editing? editing? #:details? details?
+                                       #:logs logs #:sort-key sort-key #:system system)))
+              (curses-draw screen (dashboard-lines height) colors?)
               (let ((keys (curses-read-keys screen refresh)) (quit? #f))
                 (for-each
                  (lambda (key)
@@ -741,7 +754,7 @@
                           ((and node-id (eq? key 'right))
                            (set! collapsed (delete node-id collapsed)) (rebuild!)))
                          (set! selected (selection-index rows selected)))))))
-                 keys)
+                 (coalesce-scroll keys))
                 (if (or quit? (stop?)) #t
                     (loop id (and selected (field (list-ref rows selected) 'path))
                           offset filter editing? tree? cached? sort-key collapsed details?))))))))))

@@ -407,6 +407,9 @@ class Integration(unittest.TestCase):
         env = self.recording_env("ncurses-keys", {f"job-{i:03}": [] for i in range(50)})
         viewer, master, slave, original = self.open_tui(env=env)
         self.read_frame(viewer, master)
+        screen = self.terminals[master][0]
+        self.assertNotIn(1000 << 5, screen.mode)
+        self.assertNotIn(1006 << 5, screen.mode)
 
         os.write(master, b"s")
         self.read_frame(viewer, master)
@@ -645,18 +648,24 @@ class Integration(unittest.TestCase):
         os.write(master, b"q")
         self.wait_tui(viewer, master)
 
-    def test_18_wheel_bursts_are_drained_and_terminal_modes_restored(self):
+    def test_18_wheel_bursts_scroll_one_line_and_selection_stays_available(self):
         env = self.recording_env("wheel-navigation", {f"job-{i:03}": [] for i in range(200)})
         viewer, master, slave, original = self.open_tui(env=env)
         self.read_frame(viewer, master)
         screen = self.terminals[master][0]
-        self.assertIn(1000 << 5, screen.mode)
-        self.assertIn(1006 << 5, screen.mode)
+        self.assertNotIn(1000 << 5, screen.mode)
+        self.assertNotIn(1006 << 5, screen.mode)
+        os.write(master, b"\x1bOB" * 4)
+        self.read_frame(viewer, master, lambda lines: " /output/job-000" in "\n".join(lines), timeout=3)
+        os.write(master, b"\x1bOB" * 4)
+        self.read_frame(viewer, master, lambda lines: " /output/job-001" in "\n".join(lines), timeout=3)
+        os.write(master, b"\x1bOA" * 4)
+        self.read_frame(viewer, master, lambda lines: " /output/job-000" in "\n".join(lines), timeout=3)
         started = time.monotonic()
-        os.write(master, b"\x1b[<65;120;45M" * 100)
+        os.write(master, b"j" * 99)
         self.read_frame(viewer, master, lambda lines: " /output/job-099" in "\n".join(lines), timeout=3)
         self.assertLess(time.monotonic() - started, 3)
-        os.write(master, b"\x1b[<64;120;45M" * 99)
+        os.write(master, b"k" * 99)
         self.read_frame(viewer, master, lambda lines: " /output/job-000" in "\n".join(lines), timeout=3)
         os.write(master, b"q")
         self.read_until(viewer, master, b"\x1b[?1049l")

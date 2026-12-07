@@ -65,6 +65,11 @@
 (define (curses-size screen)
   (getmaxyx screen))
 
+(define (mouse-off!)
+  (mousemask 0)
+  (mouseinterval 0)
+  (def-prog-mode))
+
 (define (curses-draw screen lines colors?)
   (let* ((size (getmaxyx screen)) (height (car size)) (width (cadr size)))
     (attr-set! screen A_NORMAL 0)
@@ -137,20 +142,14 @@
   (set! wcwidth (module-ref (resolve-interface '(ncurses extra)) 'wcwidth))
   (let ((screen #f) (colors? #f) (cursor #f) (handlers '())
         (stop? #f) (suspend? #f) (escape-delay (getenv "ESCDELAY")))
-    (define (mouse-on!)
-      (mouseinterval 0)
-      (mousemask (logior BUTTON4_PRESSED BUTTON5_PRESSED)))
     (define (stopped?)
       ;; Do terminal I/O outside signal handlers. SIGSTOP also works for a
       ;; viewer launched without a controlling terminal (e.g. the PTY tests).
       (when suspend?
         (set! suspend? #f)
-        (mousemask 0)
-        (def-prog-mode)
+        (mouse-off!)
         (endwin)
         (kill (getpid) SIGSTOP)
-        (reset-prog-mode)
-        (mouse-on!)
         (curs-set 0)
         (clearok! screen #t))
       stop?)
@@ -177,7 +176,7 @@
             (init-pair! 6 COLOR_RED background)
             (init-pair! 7 COLOR_BLUE background)
             (init-pair! 8 COLOR_MAGENTA background)))
-        (mouse-on!)
+        (mouse-off!)
         (for-each
          (lambda (signal)
            (set! handlers

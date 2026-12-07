@@ -84,7 +84,7 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | `q`, `F10`, `Ctrl-C` | Close the viewer |
 | `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
 | `Tab` | Next recorded session |
-| `j` / `k`, up / down, mouse wheel | Select a derivation |
+| `j` / `k`, up / down | Select a derivation |
 | Escape | Clear the selection and follow the command's output |
 | Page up / down | Move by a screen |
 | Left / right | Collapse / expand the selected tree node |
@@ -107,6 +107,9 @@ build order.
 
 The default session is the newest live session, or the newest recorded session
 when none is running.
+
+The viewer leaves terminal mouse reporting disabled, so normal terminal text
+selection works while the dashboard updates.
 
 The viewer uses ncurses for terminfo-based keyboard and mouse decoding, buffered
 screen updates, colors, Unicode cell widths and terminal resizing. Monochrome
