@@ -334,6 +334,65 @@
   '(" alpha beta" " gamma")
   ((@@ (guix-progress tui) wrapped-command)
    '((command . ("alpha" "beta" "gamma"))) 12))
+(define (active-live id started)
+  `((schema . 1) (id . ,id) (pid . ,(getpid))
+    (process-stamp . ,(process-stamp (getpid)))
+    (status . running) (started . ,started) (command . ("build" ,id))))
+(define (active-done id started status)
+  `((schema . 1) (id . ,id) (pid . 0) (status . ,status)
+    (started . ,started) (ended . ,started) (command . ("build" ,id))))
+(let* ((live (active-live "live" 900))
+       (new (active-live "new" 1100))
+       (old (active-done "old" 800 'succeeded))
+       (fast (active-done "fast" 1200 'succeeded))
+       (finished (put-field (active-live "finished" 900) 'status 'succeeded)))
+  (test-equal "initial active sessions only include running work plus an explicit choice"
+    '("live" "old")
+    ((@@ (guix-progress tui) initial-active-ids) (list live old) "old"))
+  (test-equal "new running and fast completed sessions join the active set"
+    '("new" "fast")
+    ((@@ (guix-progress tui) new-active-ids)
+     '("live") '("live" "old") (list new old live fast) 1000))
+  (test-equal "completed active sessions stay visible until the viewer exits"
+    '("finished")
+    (map (lambda (session) (field session 'id))
+         ((@@ (guix-progress tui) active-session-list)
+          (list finished) '("finished"))))
+  (test-equal "dashboard title counts active sessions and names the current one"
+    " GUIX PROGRESS - 2/2 - fast"
+    ((@@ (guix-progress tui) dashboard-title) fast (list live fast)))
+  (test-equal "session date uses the recorded start time"
+    (strftime "%Y-%m-%d %H:%M:%S" (localtime 1200))
+    ((@@ (guix-progress tui) session-date) fast))
+  (let ((summary ((@@ (guix-progress tui) session-summary-lines)
+                  (list finished old))))
+    (test-assert "session list has date, status, id and command columns"
+      (and (string-contains (car summary) "STARTED")
+           (string-contains (car summary) "STATUS")
+           (string-contains (car summary) "SESSION")
+           (string-contains (car summary) "COMMAND")))
+    (test-assert "session summary includes the completed status and command"
+      (any (lambda (line)
+             (and (string-contains line "succeeded")
+                  (string-contains line "finished")
+                  (string-contains line "build finished")))
+           summary)))
+  (let* ((screen ((@@ (guix-progress tui) render-session-browser)
+                  (list finished old) #:width 100 #:height 10 #:selected 1))
+         (selected (find (lambda (line) (line-has-style? line '(selected))) screen)))
+    (test-assert "session browser names its purpose"
+      (string-contains (cdr (car screen)) "SELECT SESSION"))
+    (test-assert "session browser shows status, id and command"
+      (any (lambda (line)
+             (and (string-contains (cdr line) "succeeded")
+                  (string-contains (cdr line) "old")
+                  (string-contains (cdr line) "build old")))
+           screen))
+    (test-assert "session browser highlights the chosen row"
+      (and selected (string-contains (cdr selected) "old"))))
+  (test-assert "session browser explains an empty history"
+    (any (lambda (line) (string-contains (cdr line) "No recorded sessions."))
+         ((@@ (guix-progress tui) render-session-browser) '() #:height 8))))
 (test-assert "folded subtrees are marked"
   (any (lambda (line) (string-contains (cdr line) "root [+]"))
        (render-dashboard graph '() (derivation-rows graph #:collapsed '("root"))

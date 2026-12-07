@@ -12,7 +12,8 @@
   #:use-module (ice-9 match)
   #:use-module (ice-9 rdelim)
   #:use-module (srfi srfi-1)
-  #:export (derivation-rows render-dashboard run-viewer clean-text selected-log-lines))
+  #:export (derivation-rows render-dashboard render-session-browser run-viewer
+            clean-text selected-log-lines session-summary-lines))
 
 (define (clean-text text)
   ;; Never interpret escape sequences from commands, errors or store names.
@@ -61,6 +62,86 @@
              (minutes (quotient seconds 60)))
         (format #f "~a:~2,'0d" minutes (modulo seconds 60)))
       "-"))
+
+(define (session-date snapshot)
+  (let ((started (field snapshot 'started)))
+    (if (and (number? started) (> started 0))
+        (or (false-if-exception
+             (strftime "%Y-%m-%d %H:%M:%S"
+                       (localtime (inexact->exact (floor started)))))
+            "?")
+        "?")))
+
+(define (session-status-text snapshot)
+  (let ((status (effective-status snapshot)))
+    (if (symbol? status) (symbol->string status) "?")))
+
+(define (session-command-text snapshot)
+  (let ((command (field snapshot 'command '())))
+    (if (pair? command)
+        (clean-text (string-join command " "))
+        "-")))
+
+(define (session-summary-lines sessions)
+  (cons
+   (format #f "~a  ~a  ~a  ~a"
+           (fit "STARTED" 19) (fit "STATUS" 11) (fit "SESSION" 32)
+           "COMMAND")
+   (map (lambda (snapshot)
+          (format #f "~a  ~a  ~a  ~a"
+                  (fit (session-date snapshot) 19)
+                  (fit (session-status-text snapshot) 11)
+                  (fit (field snapshot 'id "") 32)
+                  (session-command-text snapshot)))
+        sessions)))
+
+(define (dashboard-title snapshot sessions)
+  (let* ((id (and snapshot (field snapshot 'id)))
+         (total (length sessions))
+         (index (and snapshot
+                     (list-index (lambda (session)
+                                   (equal? id (field session 'id)))
+                                 sessions))))
+    (if (and index (> total 0))
+        (format #f " GUIX PROGRESS - ~a/~a - ~a" (+ index 1) total id)
+        (format #f " GUIX PROGRESS   ~a" (or id "no session")))))
+
+(define (running-session? snapshot)
+  (eq? (effective-status snapshot) 'running))
+
+(define (initial-active-ids sessions chosen-id)
+  (delete-duplicates
+   (append (map (lambda (session) (field session 'id))
+                (filter running-session? sessions))
+           (if chosen-id (list chosen-id) '()))
+   equal?))
+
+(define (new-active-ids active known sessions viewer-start)
+  ;; Active means visible in this viewer: a session that finished while the
+  ;; viewer was open remains until it closes.  Only genuinely new directories
+  ;; are considered, and a fast session is caught by its start timestamp even
+  ;; if it completed before the next poll.
+  (let loop ((sessions sessions)
+             (known (delete-duplicates known equal?))
+             (new '()))
+    (if (null? sessions)
+        (reverse new)
+        (let* ((session (car sessions))
+               (id (field session 'id)))
+          (if (member id known)
+              (loop (cdr sessions) known new)
+              (loop (cdr sessions)
+                    (cons id known)
+                    (if (or (running-session? session)
+                            (>= (field session 'started 0) viewer-start))
+                        (cons id new)
+                        new)))))))
+
+(define (active-session-list sessions active-ids)
+  (filter-map (lambda (id)
+                (find (lambda (session) (equal? id (field session 'id)))
+                      sessions))
+              active-ids))
 
 (define (rank node)
   (or (list-index (lambda (state) (eq? state (field node 'state)))
@@ -467,8 +548,6 @@
   (let* ((nodes (field snapshot 'nodes '()))
          (session-end (effective-end snapshot))
          (builds (work-counts nodes)) (downloads (work-counts nodes 'substitution))
-         (active (count (lambda (session) (eq? (effective-status session) 'running))
-                        sessions))
          (chosen (selected-node rows selected))
          (column-header (column-header-line sort-key filter))
          (command-lines (wrapped-command snapshot width))
@@ -492,8 +571,7 @@
                                 (field system 'machine "?")
                                 (field system 'ip "no IP"))
                         "System unavailable"))
-         (mem-right (format #f "~a active / ~a sessions"
-                             active (length sessions)))
+         (mem-right "")
          (load-right
           (format #f "elapsed ~a   ~a"
                   (duration (and snapshot (field snapshot 'started))
@@ -502,9 +580,7 @@
          (header
           (append
            (list
-            (cons 'title
-                  (format #f " GUIX PROGRESS   ~a"
-                          (if snapshot (field snapshot 'id) "no session"))))
+            (cons 'title (dashboard-title snapshot sessions)))
            (map (lambda (line) (cons 'normal line)) command-lines)
            (list
             (cons 'normal "")
@@ -621,6 +697,43 @@
                         '())))
       lines)))
 
+(define %browser-column-widths '(19 11 32))
+
+(define (browser-prefix date status id)
+  (format #f " ~a  ~a  ~a  "
+          (fit date (first %browser-column-widths))
+          (fit status (second %browser-column-widths))
+          (fit id (third %browser-column-widths))))
+
+(define (browser-row session width selected)
+  (let* ((prefix (browser-prefix (session-date session)
+                                 (session-status-text session)
+                                 (field session 'id "")))
+         (remaining (max 1 (- width (string-length prefix) 1))))
+    (cons (if selected 'selected 'normal)
+          (string-append prefix
+                         (fit (session-command-text session) remaining)))))
+
+(define* (render-session-browser sessions #:key (width 100) (height 30)
+                                 (selected 0) (offset 0))
+  "Render the session browser.  Selection is an index into SESSIONS."
+  (let* ((title (cons 'title " GUIX PROGRESS - SELECT SESSION"))
+         (header (cons 'columns (browser-prefix "STARTED" "STATUS" "SESSION")))
+         (footer (cons 'normal " j/k or arrows move   Enter open   q quit"))
+         (capacity (max 0 (- height 3)))
+         (offset (max 0 (min offset (max 0 (- (length sessions) capacity)))))
+         (visible (take (drop sessions offset)
+                        (min capacity (max 0 (- (length sessions) offset)))))
+         (body (if (null? visible)
+                   (list (cons 'normal " No recorded sessions."))
+                   (map (lambda (session index)
+                          (browser-row session width
+                                       (and (pair? sessions)
+                                            (= (+ offset index) selected))))
+                        visible (iota (length visible)))))
+         (lines (append (list title header) body (list footer))))
+    (take lines (min (max 0 height) (length lines)))))
+
 (define* (render-dashboard snapshot sessions rows #:key (width 100) (height 30)
                            (selected #f) (offset 0) (filter "") (tree? #t)
                            (editing? #f) (details? #t) (logs '()) (sort-key #f)
@@ -634,127 +747,243 @@
                              #:tree? tree? #:editing? editing? #:details? details?
                              #:logs logs #:sort-key sort-key #:system system)))
 
+(define* (run-session-browser screen colors? stop?
+                              #:key (root (state-directory)) (refresh 0.5)
+                              (initial-sessions '()) (auto-open? #f)
+                              (viewer-start (now)))
+  (let ((sessions initial-sessions) (read-at #f)
+        (baseline (map (lambda (session) (field session 'id)) initial-sessions)))
+    (let loop ((selected-id #f) (offset 0))
+      (when (or (not read-at) (>= (- (now) read-at) refresh))
+        (set! sessions (read-sessions root))
+        (set! read-at (now)))
+      (let ((new-active
+             (and auto-open?
+                  (find (lambda (session)
+                          (let ((id (field session 'id)))
+                            (and (not (member id baseline))
+                                 (or (running-session? session)
+                                     (>= (field session 'started 0) viewer-start)))))
+                        sessions))))
+        (if new-active
+            (field new-active 'id)
+            (let* ((selected
+                    (if (and selected-id (pair? sessions))
+                        (or (list-index (lambda (session)
+                                          (equal? selected-id (field session 'id)))
+                                        sessions)
+                            0)
+                        0))
+                   (size (curses-size screen))
+                   (height (max 1 (car size))) (width (max 1 (cadr size)))
+                   (capacity (max 0 (- height 3)))
+                   (offset (max 0 (min offset (max 0 (- (length sessions) capacity)))))
+                   (offset (if (and (pair? sessions)
+                                    (>= selected (+ offset capacity)))
+                               (max 0 (+ 1 (- selected capacity)))
+                               offset)))
+              (curses-draw screen
+                           (render-session-browser sessions #:width width
+                                                   #:height height
+                                                   #:selected selected #:offset offset)
+                           colors?)
+              (let ((keys (curses-read-keys screen refresh)) (action #f))
+                (define (selected-index)
+                  (if (and selected-id (pair? sessions))
+                      (or (list-index (lambda (session)
+                                        (equal? selected-id (field session 'id)))
+                                      sessions)
+                          0)
+                      0))
+                (define (move! index)
+                  (when (and (pair? sessions) (<= 0 index) (< index (length sessions)))
+                    (set! selected-id (field (list-ref sessions index) 'id))))
+                (for-each
+                 (lambda (key)
+                   (unless action
+                     (let ((index (selected-index)))
+                       (cond
+                        ((member key '("q" "Q" quit)) (set! action 'quit))
+                        ((eq? key 'enter)
+                         (when (pair? sessions)
+                           (set! action (field (list-ref sessions index) 'id))))
+                        ((member key '("j" down)) (move! (+ index 1)))
+                        ((member key '("k" up)) (move! (- index 1)))
+                        ((eq? key 'page-down) (move! (+ index capacity)))
+                        ((eq? key 'page-up) (move! (- index capacity)))))))
+                 (coalesce-scroll keys))
+                (if (or action (stop?))
+                    (and (string? action) action)
+                    (loop selected-id offset)))))))))
+
+(define* (run-dashboard screen colors? stop?
+                        #:key (root (state-directory)) id
+                        (initial-sessions '()) (refresh 0.5))
+  (let* ((viewer-start (now))
+         (known (map (lambda (session) (field session 'id)) initial-sessions))
+         (active (initial-active-ids initial-sessions id))
+         (sessions initial-sessions) (read-at #f)
+         (row-snapshot #f) (row-options #f) (cached-rows '())
+         (cpu-sample (read-cpu-times)) (system (system-stats)))
+    (define (rows-for snapshot tree? cached? filter collapsed sort-key)
+      (let ((options (list tree? cached? filter collapsed sort-key)))
+        (unless (and (eq? snapshot row-snapshot) (equal? options row-options))
+          (set! cached-rows
+                (derivation-rows snapshot #:tree? tree? #:cached? cached?
+                                 #:filter filter #:collapsed collapsed #:sort-key sort-key))
+          (set! row-snapshot snapshot)
+          (set! row-options options))
+        cached-rows))
+    (let loop ((id id) (selected #f) (offset 0) (filter "")
+               (editing? #f) (tree? #t) (cached? #f) (sort-key #f)
+               (collapsed '()) (details? #t))
+      ;; Navigation uses the last snapshot; disk polling follows the
+      ;; refresh clock rather than the number of wheel/key events.
+      (when (or (not read-at) (>= (- (now) read-at) refresh))
+        (let ((current (read-cpu-times)))
+          (set! system (system-stats (cpu-percent cpu-sample current)))
+          (set! cpu-sample current))
+        (set! sessions (read-sessions root))
+        (let ((new (new-active-ids active known sessions viewer-start)))
+          (unless (null? new)
+            (set! active (append active new)))
+          (set! known (map (lambda (session) (field session 'id)) sessions)))
+        (set! read-at (now)))
+      (let* ((active-list (active-session-list sessions active))
+             (snapshot (or (and id (find (lambda (session)
+                                           (equal? id (field session 'id)))
+                                         sessions))
+                           (and (pair? active-list) (car active-list))))
+             (id (and snapshot (field snapshot 'id)))
+             (rows (rows-for snapshot tree? cached? filter collapsed sort-key))
+             (selected (selection-index rows selected))
+             (chosen (selected-node rows selected))
+             (logs (selected-log-lines snapshot chosen))
+             (size (curses-size screen))
+             (height (max 1 (car size))) (width (max 1 (cadr size)))
+             (command-count (length (wrapped-command snapshot width)))
+             ;; Navigation still moves one row when the log fills the screen.
+             (capacity (max 1 (caddr (dashboard-layout height details? logs chosen
+                                                       command-count))))
+             (offset (max 0 (min offset (max 0 (- (length rows) capacity))
+                                 (or selected offset))))
+             (offset (if (and selected (>= selected (+ offset capacity)))
+                         (+ 1 (- selected capacity)) offset)))
+        (define (rebuild!)
+          (let ((path (and selected (field (list-ref rows selected) 'path))))
+            (set! rows (rows-for snapshot tree? cached? filter collapsed sort-key))
+            (set! selected (selection-index rows path))))
+        (define (dashboard-lines line-count)
+          (map (lambda (line) (cons (car line) (clean-text (cdr line))))
+               (render-dashboard snapshot active-list rows #:width width
+                                 #:height line-count #:selected selected
+                                 #:offset offset #:filter filter #:tree? tree?
+                                 #:editing? editing? #:details? details?
+                                 #:logs logs #:sort-key sort-key #:system system)))
+        (curses-draw screen (dashboard-lines height) colors?)
+        (let ((keys (curses-read-keys screen refresh)) (quit? #f))
+          (for-each
+           (lambda (key)
+             (unless quit?
+               (let* ((node (selected-node rows selected))
+                      (node-id (and node (field node 'id))))
+                 (cond
+                  ((and (not editing?) (member key '("q" "Q" quit)))
+                   (set! quit? #t))
+                  (editing?
+                   (cond
+                    ((memq key '(enter escape)) (set! editing? #f))
+                    ((eq? key 'backspace)
+                     (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
+                    ((and (string? key) (= (string-length key) 1)
+                          (char>=? (string-ref key 0) #\space))
+                     (set! filter (string-append filter key))))
+                   (rebuild!) (set! offset 0))
+                  (else
+                   (cond
+                    ((member key '("j" down)) (set! selected (if selected (+ selected 1) 0)))
+                    ((member key '("k" up)) (set! selected (max 0 (- (or selected 1) 1))))
+                    ((eq? key 'page-down) (set! selected (+ (or selected 0) capacity)))
+                    ((eq? key 'page-up) (set! selected (max 0 (- (or selected 0) capacity))))
+                    ((eq? key 'escape) (set! selected #f))
+                    ((eq? key 'next-session)
+                     (when (pair? active-list)
+                       (let ((index (or (list-index (lambda (session)
+                                                      (equal? id (field session 'id)))
+                                                    active-list)
+                                        0)))
+                         (set! snapshot
+                               (list-ref active-list
+                                         (modulo (+ index 1) (length active-list))))
+                         (set! id (field snapshot 'id))))
+                     (set! selected #f) (set! offset 0) (rebuild!))
+                    ((equal? key "/") (set! editing? #t))
+                    ((equal? key "T") (set! tree? (not tree?)) (rebuild!))
+                    ((equal? key "a") (set! cached? (not cached?)) (rebuild!))
+                    ((equal? key "s")
+                     (set! sort-key (and (not (eq? sort-key 'state)) 'state))
+                     (rebuild!))
+                    ((equal? key "b")
+                     (set! sort-key (and (not (eq? sort-key 'system)) 'system))
+                     (rebuild!))
+                    ((equal? key "t")
+                     (set! sort-key (and (not (eq? sort-key 'time)) 'time))
+                     (rebuild!))
+                    ((equal? key "p")
+                     (set! sort-key (and (not (eq? sort-key 'phase)) 'phase))
+                     (rebuild!))
+                    ((equal? key "d")
+                     (set! sort-key (and (not (eq? sort-key 'derivation)) 'derivation))
+                     (rebuild!))
+                    ((eq? key 'enter) (set! details? (not details?)))
+                    ((and node-id (eq? key 'left))
+                     (set! collapsed (cons node-id collapsed)) (rebuild!))
+                    ((and node-id (eq? key 'right))
+                     (set! collapsed (delete node-id collapsed)) (rebuild!)))
+                   (set! selected (selection-index rows selected)))))))
+           (coalesce-scroll keys))
+          (if (or quit? (stop?)) #t
+              (loop id (and selected (field (list-ref rows selected) 'path))
+                    offset filter editing? tree? cached? sort-key collapsed details?)))))))
+
 (define* (run-viewer #:key (root (state-directory)) (once? #f)
-                     (session-id #f) (refresh 0.5))
+                     (session-id #f) (refresh 0.5) (browse? #f))
   (define (pick sessions id)
     (or (and id (find (lambda (session) (string-prefix? id (field session 'id))) sessions))
         (find (lambda (session) (eq? (effective-status session) 'running)) sessions)
         (and (pair? sessions) (car sessions))))
   (if (or once? (not (and (isatty? (current-input-port)) (isatty? (current-output-port)))))
       (let* ((sessions (read-sessions root)) (snapshot (pick sessions session-id))
+             (active (if snapshot (list snapshot) '()))
              (rows (derivation-rows snapshot)))
         (for-each (lambda (line) (display (clean-text (cdr line))) (newline))
-                  (render-dashboard snapshot sessions rows #:height (+ 24 (length rows))
+                  (render-dashboard snapshot active rows #:height (+ 24 (length rows))
                                     #:selected #f #:details? #f
                                     #:logs (selected-log-lines snapshot #f)
                                     #:system (system-stats))))
       (call-with-curses
-        (lambda (screen colors? stop?)
-         (let ((sessions '()) (read-at #f)
-               (row-snapshot #f) (row-options #f) (cached-rows '())
-               (cpu-sample (read-cpu-times)) (system (system-stats)))
-          (define (rows-for snapshot tree? cached? filter collapsed sort-key)
-            (let ((options (list tree? cached? filter collapsed sort-key)))
-              (unless (and (eq? snapshot row-snapshot) (equal? options row-options))
-                (set! cached-rows
-                      (derivation-rows snapshot #:tree? tree? #:cached? cached?
-                                       #:filter filter #:collapsed collapsed #:sort-key sort-key))
-                (set! row-snapshot snapshot)
-                (set! row-options options))
-              cached-rows))
-          (let loop ((id session-id) (selected #f) (offset 0) (filter "")
-                     (editing? #f) (tree? #t) (cached? #f) (sort-key #f)
-                     (collapsed '()) (details? #t))
-            ;; Navigation uses the last snapshot; disk polling follows the
-            ;; refresh clock rather than the number of wheel/key events.
-            (when (or (not read-at) (>= (- (now) read-at) refresh))
-              (let ((current (read-cpu-times)))
-                (set! system (system-stats (cpu-percent cpu-sample current)))
-                (set! cpu-sample current))
-              (set! sessions (read-sessions root))
-              (set! read-at (now)))
-            (let* ((snapshot (pick sessions id))
-                   (id (and snapshot (field snapshot 'id)))
-                   (rows (rows-for snapshot tree? cached? filter collapsed sort-key))
-                   (selected (selection-index rows selected))
-                   (chosen (selected-node rows selected))
-                  (logs (selected-log-lines snapshot chosen))
-                   (size (curses-size screen))
-                   (height (max 1 (car size))) (width (max 1 (cadr size)))
-                   (command-count (length (wrapped-command snapshot width)))
-                  ;; Navigation still moves one row when the log fills the screen.
-                  (capacity (max 1 (caddr (dashboard-layout height details? logs chosen
-                                                             command-count))))
-                   (offset (max 0 (min offset (max 0 (- (length rows) capacity))
-                                       (or selected offset))))
-                   (offset (if (and selected (>= selected (+ offset capacity))) (+ 1 (- selected capacity)) offset)))
-              (define (rebuild!)
-                (let ((path (and selected (field (list-ref rows selected) 'path))))
-                  (set! rows (rows-for snapshot tree? cached? filter collapsed sort-key))
-                  (set! selected (selection-index rows path))))
-              (define (dashboard-lines line-count)
-                (map (lambda (line) (cons (car line) (clean-text (cdr line))))
-                     (render-dashboard snapshot sessions rows #:width width
-                                       #:height line-count #:selected selected
-                                       #:offset offset #:filter filter #:tree? tree?
-                                       #:editing? editing? #:details? details?
-                                       #:logs logs #:sort-key sort-key #:system system)))
-              (curses-draw screen (dashboard-lines height) colors?)
-              (let ((keys (curses-read-keys screen refresh)) (quit? #f))
-                (for-each
-                 (lambda (key)
-                   (unless quit?
-                     (let* ((node (selected-node rows selected))
-                            (node-id (and node (field node 'id))))
-                       (cond
-                        ((and (not editing?) (member key '("q" "Q" quit)))
-                         (set! quit? #t))
-                        (editing?
-                         (cond
-                          ((memq key '(enter escape)) (set! editing? #f))
-                          ((eq? key 'backspace)
-                           (unless (string-null? filter) (set! filter (string-drop-right filter 1))))
-                          ((and (string? key) (= (string-length key) 1) (char>=? (string-ref key 0) #\space))
-                           (set! filter (string-append filter key))))
-                         (rebuild!) (set! offset 0))
-                        (else
-                         (cond
-                          ((member key '("j" down)) (set! selected (if selected (+ selected 1) 0)))
-                          ((member key '("k" up)) (set! selected (max 0 (- (or selected 1) 1))))
-                          ((eq? key 'page-down) (set! selected (+ (or selected 0) capacity)))
-                          ((eq? key 'page-up) (set! selected (max 0 (- (or selected 0) capacity))))
-                          ((eq? key 'escape) (set! selected #f))
-                          ((eq? key 'next-session)
-                           (let ((index (or (list-index (lambda (session) (equal? id (field session 'id))) sessions) 0)))
-                             (when (pair? sessions)
-                               (set! snapshot (list-ref sessions (modulo (+ index 1) (length sessions))))
-                               (set! id (field snapshot 'id)))
-                             (set! selected #f) (set! offset 0) (rebuild!)))
-                          ((equal? key "/") (set! editing? #t))
-                          ((equal? key "T") (set! tree? (not tree?)) (rebuild!))
-                          ((equal? key "a") (set! cached? (not cached?)) (rebuild!))
-                          ((equal? key "s")
-                           (set! sort-key (and (not (eq? sort-key 'state)) 'state))
-                           (rebuild!))
-                          ((equal? key "b")
-                           (set! sort-key (and (not (eq? sort-key 'system)) 'system))
-                           (rebuild!))
-                          ((equal? key "t")
-                           (set! sort-key (and (not (eq? sort-key 'time)) 'time))
-                           (rebuild!))
-                          ((equal? key "p")
-                           (set! sort-key (and (not (eq? sort-key 'phase)) 'phase))
-                           (rebuild!))
-                          ((equal? key "d")
-                           (set! sort-key (and (not (eq? sort-key 'derivation)) 'derivation))
-                           (rebuild!))
-                          ((eq? key 'enter) (set! details? (not details?)))
-                          ((and node-id (eq? key 'left))
-                           (set! collapsed (cons node-id collapsed)) (rebuild!))
-                          ((and node-id (eq? key 'right))
-                           (set! collapsed (delete node-id collapsed)) (rebuild!)))
-                         (set! selected (selection-index rows selected)))))))
-                 (coalesce-scroll keys))
-                (if (or quit? (stop?)) #t
-                    (loop id (and selected (field (list-ref rows selected) 'path))
-                          offset filter editing? tree? cached? sort-key collapsed details?))))))))))
+       (lambda (screen colors? stop?)
+         (let* ((viewer-start (now))
+                (initial (read-sessions root))
+                (running (filter running-session? initial))
+                (requested (and session-id
+                                (find (lambda (session)
+                                        (string-prefix? session-id (field session 'id)))
+                                      initial)))
+                (chosen (or requested
+                            (and (not browse?) (pair? running) (car running))))
+                (auto-browser? (and (not session-id) (not browse?) (not chosen)))
+                (browse? (and (not chosen) (or browse? (null? running))))
+                (id (if chosen
+                        (field chosen 'id)
+                        (run-session-browser screen colors? stop?
+                                             #:root root #:refresh refresh
+                                             #:initial-sessions initial
+                                             #:auto-open? auto-browser?
+                                             #:viewer-start viewer-start))))
+           (if id
+               (run-dashboard screen colors? stop? #:root root #:id id
+                              #:refresh refresh
+                              #:initial-sessions (read-sessions root))
+               #t))))))
+

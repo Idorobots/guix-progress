@@ -21,7 +21,9 @@ With a command, run the normal Guix subcommand and record its build activity.
 The command's stdout, diagnostics, and exit status retain their usual meaning.
 
   --once                 print a plain-text snapshot and exit
-  --session=ID           initially select a recorded session (prefix accepted)
+  --session              browse and choose a recorded session
+  --session=ID           open a recorded session directly (prefix accepted)
+  --list-sessions        list recorded sessions with date, status and command
   --refresh=SECONDS      viewer refresh interval (default: 0.5)
   --state-directory=DIR  session storage directory
   --record-only          suppress the wrapper's session announcements
@@ -31,13 +33,22 @@ Examples:
   guix progress -- build hello
   guix progress -- system image --system=armhf-linux configuration.scm
   guix progress
+  guix progress --list-sessions
+  guix progress --session
   guix time-machine -C channels.scm -- progress -- build hello
 
-Viewer keys: q quit, Tab session, / filter, T tree/list, a cached,
+Viewer keys: q quit, Tab active session, / filter, T tree/list, a cached,
              s state, b system, t time, p phase, d derivation sort,
              j/k, arrows or mouse wheel move, left/right fold, Escape command log,
              Enter details, PgUp/PgDn.
 "))
+
+(define (list-recorded-sessions)
+  (let ((sessions (read-sessions (state-directory))))
+    (if (null? sessions)
+        (format #t "No recorded sessions.~%")
+        (for-each (lambda (line) (display line) (newline))
+                  (session-summary-lines sessions)))))
 
 (define (time-machine-command command)
   ;; Carry the session through time-machine's exec.  The extension must be
@@ -141,25 +152,36 @@ Viewer keys: q quit, Tab session, / filter, T tree/list, a cached,
 (define-command (guix-progress . args)
   (category development)
   (synopsis "run Guix commands with recorded build activity, or view sessions")
-  (let loop ((args args) (once? #f) (session #f) (refresh 0.5) (record-only? #f))
+  (let loop ((args args) (once? #f) (session #f) (browse? #f)
+             (list-sessions? #f) (refresh 0.5) (record-only? #f))
     (match args
-      (() (run-viewer #:once? once? #:session-id session #:refresh refresh))
+      (() (if list-sessions?
+              (list-recorded-sessions)
+              (run-viewer #:once? once? #:session-id session
+                          #:refresh refresh #:browse? browse?)))
       (((or "--help" "-h")) (show-help))
       (("--" command ...)
        (when (null? command) (error "expected a Guix command after --"))
        (run-recorded command record-only?))
-      (("--once" rest ...) (loop rest #t session refresh record-only?))
-      (("--record-only" rest ...) (loop rest once? session refresh #t))
+      (("--once" rest ...)
+       (loop rest #t session browse? list-sessions? refresh record-only?))
+      (("--session" rest ...)
+       (loop rest once? session #t list-sessions? refresh record-only?))
+      (("--list-sessions" rest ...)
+       (loop rest once? session browse? #t refresh record-only?))
+      (("--record-only" rest ...)
+       (loop rest once? session browse? list-sessions? refresh #t))
       ((option rest ...)
        (cond
         ((string-prefix? "--state-directory=" option)
          (setenv "GUIX_PROGRESS_STATE_DIRECTORY" (substring option 18))
-         (loop rest once? session refresh record-only?))
+         (loop rest once? session browse? list-sessions? refresh record-only?))
         ((string-prefix? "--session=" option)
-         (loop rest once? (substring option 10) refresh record-only?))
+         (loop rest once? (substring option 10) browse? list-sessions? refresh
+               record-only?))
         ((string-prefix? "--refresh=" option)
          (let ((value (string->number (substring option 10))))
            (unless (and (real? value) (<= 0.1 value 60))
              (error "refresh interval must be between 0.1 and 60 seconds" option))
-           (loop rest once? session value record-only?)))
+           (loop rest once? session browse? list-sessions? value record-only?)))
         (else (error "unknown progress option; use -- before the Guix command" option)))))))

@@ -210,6 +210,44 @@ class Integration(unittest.TestCase):
         )
         return self.env | {"GUIX_PROGRESS_STATE_DIRECTORY": str(directory.parent)}
 
+    def process_stamp(self, pid):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]
+
+    def write_session(self, root, name, status, started, pid=0, command=("build", "test")):
+        root = Path(root)
+        directory = root / name
+        directory.mkdir(parents=True, exist_ok=True)
+        command_text = " ".join(f'"{part}"' for part in command)
+        fields = [
+            "(schema . 1)",
+            f'(id . "{name}")',
+            f"(pid . {pid})",
+            f"(status . {status})",
+            f"(started . {started})",
+            f"(command . ({command_text}))",
+            "(roots . ())",
+            "(nodes . ())",
+        ]
+        if status == "running":
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            fields.extend([
+                f'(boot-id . "{boot}")',
+                f'(process-stamp . "{self.process_stamp(pid)}")',
+                "(stage . building)",
+            ])
+        else:
+            fields.append(f"(ended . {started + 1})")
+        temporary = directory / "snapshot.tmp"
+        temporary.write_text("(" + " ".join(fields) + ")")
+        temporary.replace(directory / "snapshot.scm")
+        return self.env | {"GUIX_PROGRESS_STATE_DIRECTORY": str(root)}
+
+    def live_process(self):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(self.cleanup_process, process)
+        return process
+
     def wait_tui(self, process, master):
         # A real terminal continuously consumes output, including redraws queued
         # by a burst of test keys.  Do that here instead of filling the PTY.
@@ -405,7 +443,8 @@ class Integration(unittest.TestCase):
 
     def test_20_ncurses_keys_filter_and_details(self):
         env = self.recording_env("ncurses-keys", {f"job-{i:03}": [] for i in range(50)})
-        viewer, master, slave, original = self.open_tui(env=env)
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session=ncurses-keys"))
         self.read_frame(viewer, master)
         screen = self.terminals[master][0]
         self.assertNotIn(1000 << 5, screen.mode)
@@ -455,7 +494,9 @@ class Integration(unittest.TestCase):
         env = self.recording_env("unicode-log", {"job": []}, logs=True)
         preview = Path(env["GUIX_PROGRESS_STATE_DIRECTORY"]) / "session/build-tail.scm"
         preview.write_text('((lines . ("' + "界" * 80 + '" "Cafe\u0301 茶")))')
-        viewer, master, slave, original = self.open_tui(env=env, columns=80, rows=24)
+        viewer, master, slave, original = self.open_tui(
+            env=env, columns=80, rows=24,
+            command=("progress", "--session=unicode-log"))
         self.read_frame(viewer, master)
         os.write(master, b"j")
         lines = self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
@@ -467,7 +508,8 @@ class Integration(unittest.TestCase):
 
     def test_22_monochrome_terminal_and_f10(self):
         env = self.recording_env("monochrome", {"job": []}) | {"TERM": "vt100"}
-        viewer, master, slave, original = self.open_tui(env=env)
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session=monochrome"))
         self.read_frame(viewer, master)
         os.write(master, b"j")
         self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
@@ -614,7 +656,8 @@ class Integration(unittest.TestCase):
             '(kind . build) (state . succeeded) (outputs . ("/output")) '
             f'(log . "{logfile}")))))'
         )
-        viewer, master, slave, original = self.open_tui(rows=34)
+        viewer, master, slave, original = self.open_tui(
+            rows=34, command=("progress", "--session=legacy-log-test"))
         self.read_until(viewer, master, b"COMMAND LOG")
         os.write(master, b"j")
         screen = self.read_until(viewer, master, b"legacy-line-19")
@@ -628,7 +671,8 @@ class Integration(unittest.TestCase):
             "root": ["left", "right"], "left": ["shared"],
             "right": ["shared"], "shared": [], "zz-after": [],
         })
-        viewer, master, slave, original = self.open_tui(env=env)
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session=shared-navigation"))
         self.read_frame(viewer, master)
 
         def selected_name(name):
@@ -650,7 +694,8 @@ class Integration(unittest.TestCase):
 
     def test_18_wheel_bursts_scroll_one_line_and_selection_stays_available(self):
         env = self.recording_env("wheel-navigation", {f"job-{i:03}": [] for i in range(200)})
-        viewer, master, slave, original = self.open_tui(env=env)
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session=wheel-navigation"))
         self.read_frame(viewer, master)
         screen = self.terminals[master][0]
         self.assertNotIn(1000 << 5, screen.mode)
@@ -676,7 +721,8 @@ class Integration(unittest.TestCase):
 
     def test_19_escape_without_command_logs_restores_the_header(self):
         env = self.recording_env("empty-command-log", {f"job-{i:03}": [] for i in range(30)}, logs=True)
-        viewer, master, slave, original = self.open_tui(env=env, rows=14)
+        viewer, master, slave, original = self.open_tui(
+            env=env, rows=14, command=("progress", "--session=empty-command-log"))
         self.read_frame(viewer, master)
         for _ in range(3):
             os.write(master, b"j" * 25)
@@ -693,6 +739,136 @@ class Integration(unittest.TestCase):
         os.write(master, b"q")
         self.wait_tui(viewer, master)
 
+
+    def test_25_list_sessions_reports_sorted_date_status_and_command(self):
+        env = self.recording_env("list-report", {"job": []})
+        state = Path(env["GUIX_PROGRESS_STATE_DIRECTORY"])
+        env = self.write_session(state, "list-later", "succeeded", 200,
+                                 command=("build", "later"))
+        output = self.run_guix("progress", "--list-sessions", env=env).stdout
+        lines = output.splitlines()
+        self.assertIn("STARTED", lines[0])
+        self.assertIn("STATUS", lines[0])
+        self.assertIn("SESSION", lines[0])
+        self.assertIn("COMMAND", lines[0])
+        later = next(line for line in lines if "list-later" in line)
+        earlier = next(line for line in lines if "list-report" in line)
+        self.assertLess(lines.index(later), lines.index(earlier))
+        self.assertRegex(later, r"^\d{4}-\d{2}-\d{2} ")
+        self.assertIn("succeeded", later)
+        self.assertIn("build later", later)
+        self.assertIn("interrupted", earlier)
+        self.assertIn("build test", earlier)
+
+    def test_26_empty_start_browser_selects_an_archived_session(self):
+        env = self.recording_env("browse-archive", {"job": []})
+        viewer, master, slave, original = self.open_tui(env=env)
+        lines = self.read_frame(
+            viewer, master,
+            lambda lines: any("SELECT SESSION" in line for line in lines))
+        screen = "\n".join(lines)
+        self.assertIn("browse-archive", screen)
+        self.assertIn("interrupted", screen)
+        self.assertIn("build test", screen)
+        os.write(master, b"\r")
+        lines = self.read_frame(
+            viewer, master,
+            lambda lines: any("GUIX PROGRESS - 1/1 - browse-archive" in line
+                              for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_27_tab_cycles_only_active_sessions(self):
+        root = Path(self.temporary.name) / "active-tabs"
+        now = int(time.time())
+        old_process = self.live_process()
+        new_process = self.live_process()
+        env = self.write_session(root, "tab-old", "running", now - 10,
+                                 pid=old_process.pid)
+        env = self.write_session(root, "tab-new", "running", now,
+                                 pid=new_process.pid)
+        env = self.write_session(root, "tab-archive", "succeeded", now - 20)
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/2 - tab-new" in line
+                                          for line in lines))
+        os.write(master, b"\t")
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 2/2 - tab-old" in line
+                                          for line in lines))
+        os.write(master, b"\t")
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/2 - tab-new" in line
+                                          for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_28_completed_session_stays_active_when_new_sessions_arrive(self):
+        root = Path(self.temporary.name) / "session-retention"
+        first = self.live_process()
+        now = int(time.time())
+        env = self.write_session(root, "retention-a", "running", now,
+                                 pid=first.pid)
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/1 - retention-a" in line
+                                          for line in lines))
+        self.write_session(root, "retention-a", "succeeded", now)
+        time.sleep(0.7)
+        second = self.live_process()
+        self.write_session(root, "retention-b", "running", now + 1,
+                           pid=second.pid)
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/2 - retention-a" in line
+                                          for line in lines))
+        os.write(master, b"\t")
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 2/2 - retention-b" in line
+                                          for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_29_new_session_replaces_an_empty_browser(self):
+        root = Path(self.temporary.name) / "auto-browser"
+        env = self.env | {"GUIX_PROGRESS_STATE_DIRECTORY": str(root)}
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master,
+                        lambda lines: any("SELECT SESSION" in line
+                                          and "GUIX PROGRESS" in line
+                                          for line in lines))
+        process = self.live_process()
+        self.write_session(root, "auto-new", "running", int(time.time()),
+                           pid=process.pid)
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/1 - auto-new" in line
+                                          for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_30_session_option_opens_the_browser_directly(self):
+        env = self.recording_env("session-browser-option", {"job": []})
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session"))
+        self.read_frame(viewer, master,
+                        lambda lines: any("SELECT SESSION" in line
+                                          for line in lines))
+        os.write(master, b"\r")
+        self.read_frame(
+            viewer, master,
+            lambda lines: any("GUIX PROGRESS - 1/1 - session-browser-option" in line
+                              for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
 
     def test_24_channel_bundles_ncurses_without_a_user_installation(self):
         build = self.run_guix("repl", "tests/channel.scm")

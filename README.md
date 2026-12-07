@@ -74,7 +74,9 @@ must be discoverable in the selected Guix environment too.
 
 ```sh
 guix progress --once                 # Plain-text snapshot; also the non-TTY default.
-guix progress --session=12345        # Initially select a session ID/prefix.
+guix progress --list-sessions        # Date, status, session ID and command.
+guix progress --session              # Browse all recorded sessions.
+guix progress --session=12345        # Open a session directly (ID prefix accepted).
 guix progress --refresh=1            # Refresh once per second.
 guix progress --state-directory=DIR  # Alternate storage, for either mode.
 ```
@@ -83,7 +85,7 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 |---|---|
 | `q`, `F10`, `Ctrl-C` | Close the viewer |
 | `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
-| `Tab` | Next recorded session |
+| `Tab` | Next active session |
 | `j` / `k`, up / down | Select a derivation |
 | Escape | Clear the selection and follow the command's output |
 | Page up / down | Move by a screen |
@@ -98,6 +100,9 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | `a` | Show / hide recorded cached roots |
 | Enter | Show / hide selected derivation details |
 
+In the session browser, `j`/`k`, arrows, Page Up/Down, and Enter select a
+session; `q` closes the viewer.
+
 Only one sort criterion is active at a time. Pressing a different sort key
 switches criteria, while pressing the active key turns sorting off and returns
 to the default ordering. The active criterion is underlined in the column
@@ -105,8 +110,16 @@ heading. In the flat list the default order is the current build first, then
 pending work in the order the daemon will build it, then completed work in
 build order.
 
-The default session is the newest live session, or the newest recorded session
-when none is running.
+At startup the viewer opens the newest running session. Sessions spawned while
+the viewer is open are added automatically without changing the current
+selection. A session remains viewer-active after it completes, so several
+sessions can be started and compared with `Tab` until the viewer is closed.
+`Tab` never cycles through archived sessions.
+
+When no session is running at startup, the viewer opens the session browser
+instead. Selecting a past session makes it active for that viewer. An
+automatically opened browser switches to the first new active session as soon
+as one appears; `--session` keeps the browser open until a selection is made.
 
 The viewer leaves terminal mouse reporting disabled, so normal terminal text
 selection works while the dashboard updates.
@@ -118,12 +131,13 @@ terminals use reverse video for selection. `ESCDELAY` can override the default
 
 ### Dashboard layout
 
-The first header line identifies the session. The command being recorded
-follows on the second line and wraps to the terminal width. Below the blank
-separator, CPU, memory, and a 15-minute load bar (normalised by CPU count, like
-Glances) are shown with the host system details and IP on the CPU line, the
-session count on the memory line, and the elapsed time plus clock on the load
-line. The result is shown under the stage in the statistics column.
+The first header line identifies the active session as
+`GUIX PROGRESS - 1/3 - session_id`, with the current position out of all
+viewer-active sessions. The command being recorded follows on the second line
+and wraps to the terminal width. Below the blank separator, CPU, memory, and a
+15-minute load bar (normalised by CPU count, like Glances) are shown with the
+host system details and IP on the CPU line and the elapsed time plus clock on
+the load line. The result is shown under the stage in the statistics column.
 
 Build and substitution totals occupy a dedicated left column beside the
 derivation table. The table takes the remaining width; on terminals narrower
