@@ -86,6 +86,7 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | `q`, `F10`, `Ctrl-C` | Close the viewer |
 | `Ctrl-Z` | Suspend with the terminal restored; resume with the shell's `fg` |
 | `Tab` | Next active session |
+| `S` | Open the session browser |
 | `j` / `k`, up / down | Select a derivation |
 | Escape | Clear the selection and follow the command's output |
 | Page up / down | Move by a screen |
@@ -101,7 +102,8 @@ guix progress --state-directory=DIR  # Alternate storage, for either mode.
 | Enter | Show / hide selected derivation details |
 
 In the session browser, `j`/`k`, arrows, Page Up/Down, and Enter select a
-session; `q` closes the viewer.
+session. `q` closes the browser; when it was opened with `S`, closing it
+returns to the dashboard.
 
 Only one sort criterion is active at a time. Pressing a different sort key
 switches criteria, while pressing the active key turns sorting off and returns

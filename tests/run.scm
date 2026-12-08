@@ -379,9 +379,11 @@
                '((stage . building))
                '((total . 10) (building . 1) (pending . 2) (succeeded . 3)
                  (failed . 1) (available . 4) (blocked . 0) (cancelled . 0))
-               '((total . 5) (substituting . 1) (substituted . 2) (failed . 1))))
+               '((total . 6) (substituting . 1) (pending . 1)
+                 (substituted . 2) (failed . 1))))
        (substitutes (list-index (lambda (line) (string-contains (cdr line) "Substitutes"))
                                 stats))
+       (download-stats (take (drop stats (+ substitutes 1)) 5))
        (stage (list-index (lambda (line) (string-contains (cdr line) "Stage")) stats))
        (stage-line (list-ref stats stage))
        (succeeded (find (lambda (line) (string-contains (cdr line) "succeeded")) stats))
@@ -403,6 +405,13 @@
     (list-ref stats (- substitutes 1)))
   (test-equal "blank line follows Substitutes" '(normal . "")
     (list-ref stats (- (length stats) 1)))
+  (test-assert "substitute counters include pending work"
+    (any (lambda (line) (string-contains (cdr line) "pending")) download-stats))
+  (test-assert "substitute counters use build lifecycle labels"
+    (and (any (lambda (line) (string-contains (cdr line) "running")) download-stats)
+         (any (lambda (line) (string-contains (cdr line) "succeeded")) download-stats)
+         (not (any (lambda (line) (string-contains (cdr line) "active")) download-stats))
+         (not (any (lambda (line) (string-contains (cdr line) "completed")) download-stats))))
   (test-assert "succeeded value is green" (line-has-style? succeeded '(succeeded)))
   (test-assert "failed value is red" (line-has-style? failed '(failed))))
 (test-equal "long commands wrap to the terminal width"

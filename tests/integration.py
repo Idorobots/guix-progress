@@ -872,6 +872,39 @@ class Integration(unittest.TestCase):
         self.assertEqual(viewer.returncode, 0)
         self.assertEqual(termios.tcgetattr(slave), original)
 
+    def test_31_s_key_opens_the_session_browser(self):
+        root = Path(self.temporary.name) / "s-browser"
+        now = int(time.time())
+        process = self.live_process()
+        env = self.write_session(root, "s-current", "running", now,
+                                 pid=process.pid)
+        self.write_session(root, "s-archived", "succeeded", now - 10)
+        viewer, master, slave, original = self.open_tui(env=env)
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/1 - s-current" in line
+                                          for line in lines))
+        os.write(master, b"S")
+        lines = self.read_frame(viewer, master,
+                                lambda lines: any("SELECT SESSION" in line
+                                                  for line in lines))
+        self.assertIn("s-archived", "\n".join(lines))
+        os.write(master, b"q")
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 1/1 - s-current" in line
+                                          for line in lines))
+        os.write(master, b"S")
+        self.read_frame(viewer, master,
+                        lambda lines: any("SELECT SESSION" in line
+                                          for line in lines))
+        os.write(master, b"j\r")
+        self.read_frame(viewer, master,
+                        lambda lines: any("GUIX PROGRESS - 2/2 - s-archived" in line
+                                          for line in lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+        self.assertEqual(viewer.returncode, 0)
+        self.assertEqual(termios.tcgetattr(slave), original)
+
     def test_24_channel_bundles_ncurses_without_a_user_installation(self):
         build = self.run_guix("repl", "tests/channel.scm")
         channel, profile = build.stdout.strip().splitlines()[-2:]

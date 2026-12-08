@@ -480,8 +480,9 @@
    (cons 'normal "")
    (cons 'section " Substitutes")
    (stat-line "known" (field downloads 'total 0) #f)
-   (stat-line "active" (field downloads 'substituting 0) #f)
-   (stat-line "completed" (field downloads 'substituted 0) 'succeeded)
+   (stat-line "running" (field downloads 'substituting 0) #f)
+   (stat-line "pending" (field downloads 'pending 0) #f)
+   (stat-line "succeeded" (field downloads 'substituted 0) 'succeeded)
    (stat-line "failed" (field downloads 'failed 0) 'failed)
    (cons 'normal "")))
 
@@ -782,7 +783,7 @@
   "Render the session browser.  Selection is an index into SESSIONS."
   (let* ((title (cons 'title " GUIX PROGRESS - SELECT SESSION"))
          (header (cons 'columns (browser-prefix "STARTED" "STATUS" "SESSION")))
-         (footer (cons 'normal " j/k or arrows move   Enter open   q quit"))
+         (footer (cons 'normal " j/k or arrows move   Enter open   q close"))
          (capacity (max 0 (- height 3)))
          (offset (max 0 (min offset (max 0 (- (length sessions) capacity)))))
          (visible (take (drop sessions offset)
@@ -982,6 +983,16 @@
                                          (modulo (+ index 1) (length active-list))))
                          (set! id (field snapshot 'id))))
                      (set! selected #f) (set! offset 0) (rebuild!))
+                    ((equal? key "S")
+                     (let ((choice (run-session-browser
+                                    screen colors? stop?
+                                    #:root root #:refresh refresh
+                                    #:initial-sessions sessions)))
+                       (when (and choice (not (equal? choice id)))
+                         (set! id choice)
+                         (unless (member choice active)
+                           (set! active (append active (list choice))))
+                         (set! selected #f) (set! offset 0))))
                     ((equal? key "/") (set! editing? #t))
                     ((equal? key "T") (set! tree? (not tree?)) (rebuild!))
                     ((equal? key "a") (set! cached? (not cached?)) (rebuild!))

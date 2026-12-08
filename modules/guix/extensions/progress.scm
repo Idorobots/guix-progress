@@ -37,10 +37,10 @@ Examples:
   guix progress --session
   guix time-machine -C channels.scm -- progress -- build hello
 
-Viewer keys: q quit, Tab active session, / filter, T tree/list, a cached,
-             s state, b system, t time, p phase, d derivation sort,
-             j/k, arrows or mouse wheel move, left/right fold, Escape command log,
-             Enter details, PgUp/PgDn.
+Viewer keys: q quit, Tab active session, S browse sessions, / filter,
+             T tree/list, a cached, s state, b system, t time, p phase,
+             d derivation sort, j/k, arrows or mouse wheel move, left/right fold,
+             Escape command log, Enter details, PgUp/PgDn.
 "))
 
 (define (list-recorded-sessions)
