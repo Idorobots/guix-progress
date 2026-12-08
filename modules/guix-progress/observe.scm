@@ -7,6 +7,7 @@
   #:use-module (guix status)
   #:use-module (guix store)
   #:use-module (guix ui)
+  #:use-module (guix-progress derivations)
   #:use-module (guix-progress session)
   #:use-module (ice-9 match)
   #:use-module (ice-9 threads)
@@ -34,8 +35,11 @@
   (define (register-drv! drv kind state outputs)
     (let* ((id (derivation-file-name drv))
            (old (session-node session id))
+           (target (or (and old (field old 'target))
+                       (derivation-target-system drv)))
            (changes
             `((name . ,(drv-name drv)) (system . ,(derivation-system drv))
+              ,@(if target `((target . ,target)) '())
               (kind . ,kind) (state . ,(if (and old (eq? kind 'cached))
                                           (field old 'state) state))
               (outputs . ,(delete-duplicates

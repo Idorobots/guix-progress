@@ -277,13 +277,14 @@ class Integration(unittest.TestCase):
                 return None
 
             snapshot = self.wait_for(running)
-            viewer, master, slave, original = self.open_tui()
+            viewer, master, slave, original = self.open_tui(columns=150)
             screen = self.read_until(viewer, master, b"COMMAND LOG")
             self.assertIn(b"\x1b[?1049h", screen)
             self.assertFalse(any(cell.bg == "green" for row in self.terminals[master][0].buffer.values()
                                  for cell in row.values()))  # No selection at startup.
             self.assertIn(b"COMMAND LOG", screen)
             self.assertIn(b"Builds", screen)
+            self.assertIn(b"TARGET SYSTEM", screen)
             os.write(master, b"j")
             self.read_until(viewer, master, b"SELECTED DERIVATION")
 

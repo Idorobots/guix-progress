@@ -495,9 +495,10 @@
                            (make-string (* 2 (min 16 (field row 'depth 0))) #\space)
                            (if (> (field row 'depth 0) 0) "`- " ""))
                           "")))
-    (format #f " ~a ~a ~a ~a ~a~a~a~a"
+    (format #f " ~a ~a ~a ~a ~a ~a~a~a~a"
             (fit (field node 'state) 13)
             (fit (field node 'system "-") 16)
+            (fit (or (field node 'target) "-") 16)
             (fit (duration (field node 'started)
                            (or (field node 'ended) session-end)) 7)
             (fit (if percent
@@ -554,7 +555,8 @@
 
 (define %column-headers
   '((state "STATE" 13) (system "BUILD SYSTEM" 16)
-    (time "TIME" 7) (phase "PHASE" 14) (derivation "DERIVATION" 0)))
+    (target "TARGET SYSTEM" 16) (time "TIME" 7) (phase "PHASE" 14)
+    (derivation "DERIVATION" 0)))
 
 (define* (column-header-line sort-key #:optional (filter ""))
   (define (padded text width)

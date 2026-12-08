@@ -181,8 +181,11 @@ details.
 - Dependencies are a DAG. Repeated tree edges are marked **[shared]** and folded
   subtrees are marked **[+]**; counts and the flat list still include each work
   identity only once.
-- The system column is the **build machine** from the derivation/event. An
-  x86_64 build may be cross-compiling ARM output.
+- The build system column is the **build machine** from the
+  derivation/event. An x86_64 build may be cross-compiling ARM output.
+- The target system column is the **output platform** for cross builds. It
+  shows `-` when a recording has no target, including native builds and older
+  sessions.
 - Compile percentages, when available, describe the current build phase.
 
 Plans can grow: configuration evaluation and grafting can submit new batches.

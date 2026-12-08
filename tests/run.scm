@@ -121,11 +121,27 @@
 (test-equal "system sort orders by build system"
   '("x" "y")
   (row-ids system-graph #:sort-key 'system))
+(let* ((cross (ordered-node "cross" 'pending 1 '(system . "x86_64-linux")
+                            '(target . "aarch64-linux")))
+       (row `((node . ,cross) (path . ("cross")) (depth . 0)))
+       (text ((@@ (guix-progress tui) row-text) row #f 2000))
+       (build-index (string-contains text "x86_64-linux"))
+       (target-index (string-contains text "aarch64-linux")))
+  (test-assert "row shows build and target systems separately"
+    (and build-index target-index (< build-index target-index))))
+(let* ((native (ordered-node "native" 'pending 1 '(system . "x86_64-linux")))
+       (row `((node . ,native) (path . ("native")) (depth . 0)))
+       (text ((@@ (guix-progress tui) row-text) row #f 2000))
+       (fit (@@ (guix-progress tui) fit))
+       (target-column (string-append (fit "x86_64-linux" 16) " " (fit "-" 16))))
+  (test-assert "a missing target renders a dash in the target column"
+    (string-contains text target-column)))
 (let ((line ((@@ (guix-progress tui) column-header-line) 'phase)))
   (test-equal "column header marks the sorted column"
-    '(columns (40 45 column-sorted)) (car line))
+    '(columns (57 62 column-sorted)) (car line))
   (test-equal "column header labels keep their alignment"
-    " STATE         BUILD SYSTEM     TIME    PHASE          DERIVATION" (cdr line)))
+    " STATE         BUILD SYSTEM     TARGET SYSTEM    TIME    PHASE          DERIVATION"
+    (cdr line)))
 (test-equal "unsorted column header is plain"
   'columns (car ((@@ (guix-progress tui) column-header-line) #f)))
 (test-assert "derivation header carries the active filter"
