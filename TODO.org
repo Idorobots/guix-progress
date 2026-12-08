@@ -58,7 +58,10 @@
 :END:
 When not showing a tree of derivations, show the currently built derivation at the very top, followed by the pending derivations, ordered by the building order (next built is next on the list), followed by all the built derivations (also in build order).
 
-* Bugs
+* DONE Bugs
+:LOGBOOK:
+- State "DONE"       from              [2026-12-08 Tue 10:54]
+:END:
 - Last phase keeps displaying after a derivation is successfully built. It should switch to "finished" when build is done or breaks.
 - Why are there multiple spaces after "SELECTED DERIVATION"? Use one space to separate the title from the derivation name.
 - When there are multiple outputs shown in the SELECTED DERIVATION section they should wrap around so they all remain visible.

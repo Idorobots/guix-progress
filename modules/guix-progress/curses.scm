@@ -3,7 +3,7 @@
 
 (define-module (guix-progress curses)
   #:use-module (srfi srfi-1)
-  #:export (call-with-curses curses-size curses-draw curses-read-keys))
+  #:export (call-with-curses curses-size curses-draw curses-read-keys char-cells))
 
 ;; Guile's compiler resolves autoloads eagerly. Import both constants and
 ;; procedures at viewer startup so a normal channel build needs no native
@@ -28,6 +28,12 @@
    KEY_ENTER KEY_MOUSE KEY_RESIZE key-f)
 
 (define wcwidth #f)
+
+(define (char-cells char)
+  ;; Before ncurses is loaded, or for characters without a defined width, use
+  ;; one cell. Combining marks report zero once the terminal backend loads.
+  (let ((width (and wcwidth (wcwidth char))))
+    (if (and (integer? width) (>= width 0)) width 1)))
 
 (define (fit-cells text width)
   ;; ncurses uses cell widths, not Scheme string lengths. Keep wide characters

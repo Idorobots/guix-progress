@@ -84,9 +84,25 @@
 (test-equal "state sort uses state priority"
   '("building" "pending-later" "pending-next" "built-early" "built-late")
   (row-ids ordered-graph #:sort-key 'state))
-(test-equal "phase sort orders by the phase column"
-  '("built-early" "building" "pending-later" "pending-next" "built-late")
+(test-equal "phase sort orders by the visible phase column"
+  '("building" "pending-later" "pending-next" "built-early" "built-late")
   (row-ids ordered-graph #:sort-key 'phase))
+(let* ((done (ordered-node "done" 'succeeded 1 '(phase . "install")
+                           '(completion . 100)))
+       (row `((node . ,done) (path . ("done")) (depth . 0)))
+       (text ((@@ (guix-progress tui) row-text) row #f 2000)))
+  (test-assert "a completed build displays the finished phase"
+    (string-contains text "finished"))
+  (test-assert "a completed build hides its stale phase and progress"
+    (not (string-contains text "install"))))
+(let* ((failed (ordered-node "failed" 'failed 1 '(phase . "check")
+                             '(completion . 50)))
+       (row `((node . ,failed) (path . ("failed")) (depth . 0)))
+       (text ((@@ (guix-progress tui) row-text) row #f 2000)))
+  (test-assert "a broken build retains the phase where it failed"
+    (string-contains text "check 50%"))
+  (test-assert "a broken build is not shown as finished"
+    (not (string-contains text "finished"))))
 (test-equal "derivation sort orders by name"
   '("building" "built-early" "built-late" "pending-later" "pending-next")
   (row-ids ordered-graph #:sort-key 'derivation))
@@ -183,6 +199,10 @@
   (any (lambda (line) (and (string-contains (cdr line) "SELECTED DERIVATION")
                            (string-contains (cdr line) "root")))
        log-screen))
+(test-equal "selected heading uses one space before the derivation name"
+  " SELECTED DERIVATION root"
+  (cdr (find (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION"))
+             log-screen)))
 (test-equal "build log heading carries no derivation name" " BUILD LOG"
   (cdr (find (lambda (line) (string-contains (cdr line) "BUILD LOG")) log-screen)))
 (let* ((logged (put-field (node "logged" '()) 'log "/tmp/full-build.log"))
@@ -208,6 +228,23 @@
     (and path state outputs (< path state outputs))))
 (test-assert "selected section no longer shows a phase"
   (not (any (lambda (line) (string-contains (cdr line) "Phase:")) log-screen)))
+(let* ((outputs (list (string-append "/gnu/store/" (make-string 48 #\a) "-one")
+                      (string-append "/gnu/store/" (make-string 48 #\b) "-two")
+                      (string-append "/gnu/store/" (make-string 48 #\c) "-three")))
+       (multiple (put-field (node "multiple-outputs" '()) 'outputs outputs))
+       (graph `((roots . ("multiple-outputs")) (nodes . (,multiple))))
+       (screen (render-dashboard graph '() (derivation-rows graph)
+                                 #:width 72 #:height 32 #:selected 0))
+       (lines (map cdr screen)))
+  (test-assert "all selected outputs remain visible after wrapping"
+    (every (lambda (output)
+             (any (lambda (line) (and (string-contains line output) #t)) lines))
+           outputs))
+  (test-assert "wrapped selected output lines fit the terminal width"
+    (every (lambda (line)
+             (or (not (any (lambda (output) (string-contains line output)) outputs))
+                 (<= (string-length line) 72)))
+           lines)))
 (test-assert "selected log has a build-log heading"
   (any (lambda (line) (and (eq? (car line) 'section)
                            (string-contains (cdr line) "BUILD LOG")))
@@ -254,6 +291,28 @@
     (- (visible-derivations short) (visible-derivations full)))
   (test-equal "only available log lines are rendered" 3
     (count (lambda (line) (eq? (car line) 'log)) short)))
+(let* ((long (string-append "log-prefix-" (make-string 120 #\x)))
+       (screen (render-dashboard graph '() rows #:width 60 #:height 30 #:selected 0
+                                 #:logs (list long)))
+       (log-lines (filter (lambda (line) (eq? (car line) 'log)) screen)))
+  (test-assert "long log lines wrap onto multiple rows"
+    (> (length log-lines) 1))
+  (test-assert "wrapped log rows fit the terminal width"
+    (every (lambda (line) (<= (string-length (cdr line)) 59)) log-lines))
+  (test-equal "wrapped log rows retain all text" long
+    (string-concatenate
+     (map (lambda (line) (string-drop (cdr line) 1)) log-lines))))
+(let* ((raw (map (lambda (n)
+                   (format #f "~a-~a" n (make-string 100 #\x)))
+                 (iota 6)))
+       (screen (render-dashboard graph '() rows #:width 60 #:height 40 #:selected 0
+                                 #:logs raw))
+       (log-lines (filter (lambda (line) (eq? (car line) 'log)) screen)))
+  (test-equal "ten-line cap applies after log wrapping" 10 (length log-lines))
+  (test-assert "the newest wrapped log content is retained"
+    (any (lambda (line) (string-contains (cdr line) "5-")) log-lines))
+  (test-assert "older wrapped log content is dropped"
+    (not (any (lambda (line) (string-contains (cdr line) "0-")) log-lines))))
 (let ((screen (render-dashboard graph '() rows #:height 14 #:selected 0 #:details? #f
                                 #:logs (tail-lines log-state))))
   (test-assert "hiding details retains the selected derivation heading"

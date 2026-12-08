@@ -3,7 +3,7 @@
 
 (define-module (guix-progress tui)
   #:autoload (guix-progress curses)
-  (call-with-curses curses-size curses-draw curses-read-keys)
+  (call-with-curses curses-size curses-draw curses-read-keys char-cells)
   #:use-module (guix-progress session)
   #:use-module (guix-progress logs)
   #:use-module ((guix store) #:select (derivation-log-file))
@@ -27,6 +27,25 @@
         (string-take text width)
         (string-pad-right text width))))
 
+(define (text-cells text)
+  (let loop ((chars (string->list text)) (width 0))
+    (if (null? chars)
+        width
+        (loop (cdr chars) (+ width (char-cells (car chars)))))))
+
+(define (split-at-cells text width)
+  ;; Return the longest prefix that fits WIDTH terminal cells and the rest.
+  ;; Always take at least one character so wrapping always makes progress.
+  (let loop ((chars (string->list text)) (taken '()) (used 0))
+    (cond
+     ((null? chars) (values (list->string (reverse taken)) ""))
+     (else
+      (let* ((char (car chars)) (cells (char-cells char)))
+        (if (and (pair? taken) (> (+ used cells) width))
+            (values (list->string (reverse taken))
+                    (list->string chars))
+            (loop (cdr chars) (cons char taken) (+ used cells))))))))
+
 (define (wrap-text text width)
   (let ((width (max 1 width)))
     (let loop ((words (string-tokenize text)) (line "") (lines '()))
@@ -38,15 +57,36 @@
                (candidate (if (string-null? line) word
                               (string-append line " " word))))
           (cond
-           ((<= (string-length candidate) width)
+           ((<= (text-cells candidate) width)
             (loop (cdr words) candidate lines))
            ((string-null? line)
-            (let ((head (string-take word width))
-                  (tail (string-drop word width)))
-              (loop (if (string-null? tail) (cdr words) (cons tail (cdr words)))
-                    "" (cons head lines))))
+            (call-with-values (lambda () (split-at-cells word width))
+              (lambda (head tail)
+                (loop (if (string-null? tail) (cdr words) (cons tail (cdr words)))
+                      "" (cons head lines)))))
            (else
             (loop words "" (cons line lines))))))))))
+
+(define (wrap-fixed text width)
+  ;; Hard-wrap a log line by terminal cell width, preserving spaces and the
+  ;; original text order. Combining marks have zero width.
+  (if (string-null? text)
+      (list "")
+      (let ((width (max 1 width)))
+        (let loop ((chars (string->list text)) (line '()) (used 0) (lines '()))
+          (cond
+           ((null? chars)
+            (reverse (if (null? line) lines
+                         (cons (list->string (reverse line)) lines))))
+           (else
+            (let* ((char (car chars)) (cells (char-cells char)))
+              (if (and (pair? line) (> (+ used cells) width))
+                  (loop chars '() 0
+                        (cons (list->string (reverse line)) lines))
+                  (loop (cdr chars) (cons char line) (+ used cells) lines)))))))))
+
+(define (wrap-log-lines lines width)
+  (append-map (lambda (line) (wrap-fixed line width)) lines))
 
 (define (wrapped-command snapshot width)
   (let* ((text (if snapshot
@@ -149,6 +189,11 @@
                     succeeded substituted available cached))
       99))
 
+(define (display-phase node)
+  (if (eq? (field node 'state) 'succeeded)
+      "finished"
+      (or (field node 'phase) "-")))
+
 (define* (derivation-rows snapshot #:key (tree? #t) (cached? #f)
                          (filter "") (collapsed '()) (sort-key #f))
   "Flatten the recorded DAG, preserving ancestors of matches and marking links."
@@ -175,6 +220,11 @@
           (cond ((string<? sa sb) #t)
                 ((string<? sb sa) #f)
                 (else (name<? a b))))))
+    (define (phase-order a b)
+      (let ((sa (display-phase a)) (sb (display-phase b)))
+        (cond ((string<? sa sb) #t)
+              ((string<? sb sa) #f)
+              (else (name<? a b)))))
     (define (state-order a b)
       (let ((ra (rank a)) (rb (rank b)))
         (if (= ra rb) (name<? a b) (< ra rb))))
@@ -195,7 +245,7 @@
         ((state) (state-order a b))
         ((system) ((string-field-order 'system) a b))
         ((time) (time-order a b))
-        ((phase) ((string-field-order 'phase) a b))
+        ((phase) (phase-order a b))
         ((derivation) (name<? a b))
         (else (tree-default-order a b))))
     (define (flat-group node)
@@ -437,8 +487,9 @@
 
 (define (row-text row tree? session-end)
   (let* ((node (field row 'node))
-         (phase (or (field node 'phase) "-"))
-         (percent (field node 'completion))
+         (phase (display-phase node))
+         (percent (and (not (eq? (field node 'state) 'succeeded))
+                       (field node 'completion)))
          (tree-prefix (if tree?
                           (string-append
                            (make-string (* 2 (min 16 (field row 'depth 0))) #\space)
@@ -527,11 +578,35 @@
                 (cons (padded label width) parts)
                 (if (eq? (car entry) sort-key) (cons start end) span))))))
 
-(define* (dashboard-layout height details? logs chosen
+(define (detail-labeled-lines label text width)
+  (map (lambda (line) (string-append " " line))
+       (wrap-text (format #f "~a ~a" label text) (max 1 (- width 2)))))
+
+(define* (selected-detail-lines chosen width #:optional (details? #t))
+  (if (not chosen)
+      '()
+      (let* ((heading
+              (cons (if (field chosen 'error) 'failed 'section)
+                    (format #f " SELECTED DERIVATION ~a" (field chosen 'name))))
+             (body
+              (if details?
+                  (append
+                   (list (cons 'normal (string-append " " (field chosen 'id)))
+                         (cons 'normal (format #f " State: ~a" (field chosen 'state))))
+                   (map (lambda (line) (cons 'normal line))
+                        (if (field chosen 'error)
+                            (detail-labeled-lines "Error:" (field chosen 'error) width)
+                            (detail-labeled-lines
+                             "Outputs:"
+                             (string-join (field chosen 'outputs '()) " ")
+                             width))))
+                  '())))
+        (append (list heading) body (list (cons 'normal ""))))))
+
+(define* (dashboard-layout height detail-count logs
                            #:optional (command-count 1))
   ;; Header rows, an optional selected footer, then the table and log tail.
   (let* ((header-count (+ 6 command-count))
-         (detail-count (if chosen (if details? 5 2) 0))
          (available (max 0 (- height header-count detail-count)))
          (log-body (if (pair? logs) (min 10 (length logs)) 1))
          (log-body (max 0 (min log-body (- available 3))))
@@ -551,8 +626,10 @@
          (chosen (selected-node rows selected))
          (column-header (column-header-line sort-key filter))
          (command-lines (wrapped-command snapshot width))
-         (layout (dashboard-layout height details? logs chosen
-                                  (length command-lines)))
+         (log-lines (wrap-log-lines logs (max 1 (- width 2))))
+         (detail-lines (selected-detail-lines chosen width details?))
+         (layout (dashboard-layout height (length detail-lines) log-lines
+                                   (length command-lines)))
          (detail-count (car layout)) (log-count (cadr layout))
          (capacity (caddr layout)) (header-count (list-ref layout 3))
          (visible (take (drop rows (min offset (length rows)))
@@ -658,24 +735,7 @@
           (loop (+ index 1))))
       (set! lines (take lines (+ header-count (+ 1 capacity))))
       (when (> detail-count 0)
-        (set! lines
-              (append lines
-                      (list
-                       (cons (if (field chosen 'error) 'failed 'section)
-                             (format #f " SELECTED DERIVATION   ~a"
-                                     (field chosen 'name))))))
-        (when (= detail-count 5)
-          (set! lines
-                (append lines
-                        (list
-                         (cons 'normal (string-append " " (field chosen 'id)))
-                         (cons 'normal (format #f " State: ~a" (field chosen 'state)))
-                         (cons 'normal
-                               (if (field chosen 'error)
-                                   (format #f " Error: ~a" (field chosen 'error))
-                                   (format #f " Outputs: ~a"
-                                           (string-join (field chosen 'outputs '()) " "))))))))
-        (set! lines (append lines (list (cons 'normal "")))))
+        (set! lines (append lines detail-lines)))
       (set! lines
             (append lines
                     (list
@@ -686,15 +746,16 @@
                                      (format #f " BUILD LOG ~a" log-file)
                                      " BUILD LOG"))
                                (format #f " COMMAND LOG (latest ~a lines)" log-count))))
-                    (if (> log-count 0)
-                        (if (null? logs)
-                            (list (cons 'normal
-                                        (if chosen
-                                            " No build output available yet."
-                                            " No command output available yet.")))
-                            (map (lambda (line) (cons 'log (string-append " " line)))
-                                 (take-right logs (min log-count (length logs)))))
-                        '())))
+                     (if (> log-count 0)
+                         (if (null? log-lines)
+                             (list (cons 'normal
+                                         (if chosen
+                                             " No build output available yet."
+                                             " No command output available yet.")))
+                             (map (lambda (line) (cons 'log (string-append " " line)))
+                                  (take-right log-lines
+                                             (min log-count (length log-lines)))))
+                         '())))
       lines)))
 
 (define %browser-column-widths '(19 11 32))
@@ -861,9 +922,11 @@
              (logs (selected-log-lines snapshot chosen))
              (size (curses-size screen))
              (height (max 1 (car size))) (width (max 1 (cadr size)))
+             (log-lines (wrap-log-lines logs (max 1 (- width 2))))
+             (detail-count (length (selected-detail-lines chosen width details?)))
              (command-count (length (wrapped-command snapshot width)))
              ;; Navigation still moves one row when the log fills the screen.
-             (capacity (max 1 (caddr (dashboard-layout height details? logs chosen
+             (capacity (max 1 (caddr (dashboard-layout height detail-count log-lines
                                                        command-count))))
              (offset (max 0 (min offset (max 0 (- (length rows) capacity))
                                  (or selected offset))))

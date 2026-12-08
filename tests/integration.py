@@ -490,7 +490,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(viewer.returncode, 0)
         self.assertEqual(termios.tcgetattr(slave), original)
 
-    def test_21_wide_and_combining_log_text_does_not_wrap(self):
+    def test_21_wide_and_combining_log_text_wraps(self):
         env = self.recording_env("unicode-log", {"job": []}, logs=True)
         preview = Path(env["GUIX_PROGRESS_STATE_DIRECTORY"]) / "session/build-tail.scm"
         preview.write_text('((lines . ("' + "界" * 80 + '" "Cafe\u0301 茶")))')
@@ -501,6 +501,7 @@ class Integration(unittest.TestCase):
         os.write(master, b"j")
         lines = self.read_frame(viewer, master, lambda lines: any("SELECTED DERIVATION" in s for s in lines))
         self.assertIn(" " + "界" * 39, lines)
+        self.assertIn(" " + "界" * 2, lines)
         self.assertIn(" Café 茶", lines)
         self.assertTrue(lines[0].startswith(" GUIX PROGRESS"))
         os.write(master, b"q")
