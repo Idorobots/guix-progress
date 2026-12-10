@@ -1,0 +1,26 @@
+#!/bin/sh
+exec guix repl -- "$0" "$@"
+!#
+;;; SPDX-License-Identifier: MIT
+;;; Run the checkout with: ./pre-inst-env guix progress [ARGS...]
+
+(unless (and (> (length (command-line)) 1)
+             (string=? (cadr (command-line)) "guix"))
+  (display "Usage: ./pre-inst-env guix COMMAND [ARGS...]\n" (current-error-port))
+  (exit 2))
+
+(define root (dirname (canonicalize-path (car (command-line)))))
+(define modules (string-append root "/modules"))
+
+;; Guix prepends installed channel paths at startup, ahead of environment
+;; overrides.  Load our sources explicitly, in dependency order, after startup
+;; so neither installed bytecode nor cached modules can shadow this checkout.
+(set! %load-path (cons modules %load-path))
+(for-each
+ (lambda (module)
+   (primitive-load (string-append modules "/" module ".scm")))
+ '("guix-progress/logs" "guix-progress/session" "guix-progress/derivations"
+   "guix-progress/observe" "guix-progress/curses" "guix-progress/tui"
+   "guix/extensions/progress"))
+
+(apply (@ (guix ui) guix-main) (cdr (command-line)))

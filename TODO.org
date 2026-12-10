@@ -77,3 +77,9 @@ I'd like to be able to select text in the TUI. Currently that's not possible. Ca
 :LOGBOOK:
 - State "DONE"       from              [2026-12-08 Tue 00:43]
 :END:
+* DONE Disk space bar & stats
+:LOGBOOK:
+- State "DONE"       from              [2026-12-10 Thu 23:33]
+:END:
+- Show disk space as a bar under MEM
+- Show downloaded package size statistics

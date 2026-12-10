@@ -142,9 +142,20 @@
                      (list-index (lambda (session)
                                    (equal? id (field session 'id)))
                                  sessions))))
-    (if (and index (> total 0))
-        (format #f " GUIX PROGRESS - ~a/~a - ~a" (+ index 1) total id)
-        (format #f " GUIX PROGRESS   ~a" (or id "no session")))))
+    (string-append
+     (if (and index (> total 0))
+         (format #f " GUIX PROGRESS - ~a/~a - ~a" (+ index 1) total id)
+         (format #f " GUIX PROGRESS   ~a" (or id "no session")))
+     (if snapshot
+         (format #f " - ~a" (duration (field snapshot 'started)
+                                     (effective-end snapshot)))
+         ""))))
+
+(define (dashboard-heading snapshot sessions width)
+  (let* ((clock (strftime "%H:%M:%S" (localtime (current-time))))
+         (left-width (max 0 (- width (string-length clock) 1))))
+    (string-append (fit (dashboard-title snapshot sessions) left-width)
+                   " " clock)))
 
 (define (running-session? snapshot)
   (eq? (effective-status snapshot) 'running))
@@ -343,23 +354,38 @@
          (and (> total 0)
               (max 0 (min 100 (* 100.0 (/ (- total idle) total))))))))
 
-(define (memory-percent)
-  (or (false-if-exception
-       (call-with-input-file "/proc/meminfo"
-         (lambda (port)
-           (let loop ((total #f) (available #f))
-             (let ((line (read-line port)))
-               (cond
-                ((or (eof-object? line) (and total available))
-                 (and total available
-                      (* 100.0 (/ (- total available) total))))
-                (else
-                 (let ((parts (string-tokenize line)))
-                   (loop (if (string=? (car parts) "MemTotal:")
-                             (string->number (cadr parts)) total)
-                         (if (string=? (car parts) "MemAvailable:")
-                             (string->number (cadr parts)) available))))))))))
-      #f))
+(define (capacity-stats total free)
+  (and total free (> total 0)
+       (let ((used (- total free)))
+         `((total . ,total) (used . ,used) (free . ,free)
+           (percent . ,(* 100.0 (/ used total)))))))
+
+(define (memory-stats)
+  (false-if-exception
+   (call-with-input-file "/proc/meminfo"
+     (lambda (port)
+       (let loop ((total #f) (available #f))
+         (let ((line (read-line port)))
+           (cond
+            ((or (eof-object? line) (and total available))
+             ;; MemAvailable includes reclaimable caches, matching the bar.
+             (and total available
+                  (capacity-stats (* 1024 total) (* 1024 available))))
+            (else
+             (let ((parts (string-tokenize line)))
+               (loop (if (string=? (car parts) "MemTotal:")
+                         (string->number (cadr parts)) total)
+                     (if (string=? (car parts) "MemAvailable:")
+                         (string->number (cadr parts)) available)))))))))))
+
+(define* (disk-stats #:optional (path "/gnu/store"))
+  (false-if-exception
+   (let* ((fs (statfs path))
+          (size (file-system-block-size fs)))
+     ;; Query the store's filesystem, including separate mounts and bind mounts.
+     ;; Free blocks include reserved space; used / total is the bar's value.
+     (capacity-stats (* size (file-system-block-count fs))
+                     (* size (file-system-blocks-free fs))))))
 
 (define (load-averages)
   (false-if-exception
@@ -395,7 +421,8 @@
 (define* (system-stats #:optional (cpu #f))
   (let ((uts (false-if-exception (uname))))
     `((cpu . ,cpu)
-      (memory . ,(memory-percent))
+      (memory . ,(memory-stats))
+      (disk . ,(disk-stats))
       (load . ,(load-averages))
       (cores . ,(cpu-count))
       (hostname . ,(or (and uts (utsname:nodename uts)) (gethostname)))
@@ -405,6 +432,39 @@
       (ip . ,(local-ip)))))
 
 (define %bar-fill-width 36)
+
+(define (capacity-value bytes)
+  (if bytes
+      (let loop ((value bytes) (units '("B" "KiB" "MiB" "GiB" "TiB" "PiB" "EiB")))
+        (if (and (>= value 1024) (pair? (cdr units)))
+            (loop (/ value 1024.0) (cdr units))
+            (cons (format #f "~,1f" value) (car units))))
+      (cons "n/a" "")))
+
+(define (header-metric-details memory disk loads)
+  (let* ((capacities (map (lambda (stats)
+                           (map (lambda (key) (capacity-value (field stats key)))
+                                '(total used free)))
+                         (list memory disk)))
+         (load-values (map (lambda (value)
+                            (cons (if value (format #f "~,2f" value) "n/a") ""))
+                          (or loads '(#f #f #f))))
+         (rows (append capacities (list load-values)))
+         (number-width (apply max 6 (map (lambda (value) (string-length (car value)))
+                                        (concatenate rows)))))
+    (map (lambda (labels values)
+           (string-join
+            (map (lambda (label value)
+                   ;; Keep numbers in their own column; load values must align
+                   ;; with capacity numbers, not with the capacity units.
+                   (string-append (fit label 7) " "
+                                  (string-pad (car value) number-width) " "
+                                  (fit (cdr value) 3)))
+                 labels values)
+            "   "))
+         '(("total:" "used:" "free:") ("total:" "used:" "free:")
+           ("1 min:" "5 min:" "15 min:"))
+         rows)))
 
 (define (metric-style value careful warning critical)
   (cond ((>= value critical) 'critical)
@@ -609,7 +669,8 @@
 (define* (dashboard-layout height detail-count logs
                            #:optional (command-count 1))
   ;; Header rows, an optional selected footer, then the table and log tail.
-  (let* ((header-count (+ 6 command-count))
+  (let* ((header-count (+ 7 command-count))
+         (detail-count (min detail-count (max 0 (- height header-count 2))))
          (available (max 0 (- height header-count detail-count)))
          (log-body (if (pair? logs) (min 10 (length logs)) 1))
          (log-body (max 0 (min log-body (- available 3))))
@@ -651,22 +712,20 @@
                                 (field system 'machine "?")
                                 (field system 'ip "no IP"))
                         "System unavailable"))
-         (mem-right "")
-         (load-right
-          (format #f "elapsed ~a   ~a"
-                  (duration (and snapshot (field snapshot 'started))
-                            session-end)
-                  (strftime "%H:%M:%S" (localtime (current-time)))))
+         (memory (field system 'memory))
+         (disk (field system 'disk))
+         (metric-details (header-metric-details memory disk loads))
          (header
           (append
            (list
-            (cons 'title (dashboard-title snapshot sessions)))
+            (cons 'title (dashboard-heading snapshot sessions width)))
            (map (lambda (line) (cons 'normal line)) command-lines)
            (list
             (cons 'normal "")
             (bar-line "CPU" (field system 'cpu) cpu-right width 50 70 90)
-            (bar-line "MEM" (field system 'memory) mem-right width 50 70 90)
-            (bar-line "LOAD" load-percent load-right width 70 100 500)
+            (bar-line "MEM" (field memory 'percent) (first metric-details) width 50 70 90)
+            (bar-line "DISK" (field disk 'percent) (second metric-details) width 50 70 90)
+            (bar-line "LOAD" load-percent (third metric-details) width 70 100 500)
             (cons 'normal ""))))
          (ch-style (car column-header))
          (ch-spans (if (pair? ch-style) (cdr ch-style) '()))
@@ -738,7 +797,7 @@
           (loop (+ index 1))))
       (set! lines (take lines (+ header-count (+ 1 capacity))))
       (when (> detail-count 0)
-        (set! lines (append lines detail-lines)))
+        (set! lines (append lines (take detail-lines detail-count))))
       (set! lines
             (append lines
                     (list
@@ -1062,4 +1121,3 @@
                               #:refresh refresh
                               #:initial-sessions (read-sessions root))
                #t))))))
-

@@ -297,9 +297,9 @@
          command-logs (count (lambda (line) (eq? (car line) 'log)) command-screen))
        (test-assert (format #f "log and derivation panes fit height ~a" height)
          (and (= height (length screen)) (= height (length command-screen))
-              (or (= height 14) (> (visible-derivations screen) 0))
+              (or (<= height 15) (> (visible-derivations screen) 0))
               (> (visible-derivations command-screen) 0))))))
- '((14 0 4) (15 0 5) (18 3 8) (24 9 10) (30 10 10)))
+ '((14 0 3) (15 0 4) (18 2 7) (24 8 10) (30 10 10)))
 (let* ((logs (tail-lines log-state))
        (full (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs logs))
        (short (render-dashboard busy-graph '() busy-rows #:height 30 #:selected 0 #:logs (take logs 3))))
@@ -333,30 +333,62 @@
                                 #:logs (tail-lines log-state))))
   (test-assert "hiding details retains the selected derivation heading"
     (any (lambda (line) (string-contains (cdr line) "SELECTED DERIVATION")) screen))
-  (test-equal "hiding details leaves log room" 2
+  (test-equal "hiding details leaves log room" 1
     (count (lambda (line) (eq? (car line) 'log)) screen)))
 
-(let* ((system '((cpu . 40.0) (memory . 60.0) (load . (1.0 2.0 3.0))
+(let* ((capacity (@@ (guix-progress tui) capacity-stats))
+       (gib (expt 1024 3))
+       (system `((cpu . 40.0)
+                  (memory . ,(capacity (* 16 gib) (* 6 gib)))
+                  (disk . ,(capacity (* 128 gib) (* 32 gib)))
+                  (load . (1.0 2.0 3.0))
                   (cores . 4) (hostname . "host") (sysname . "Linux")
                   (release . "6.12") (machine . "x86_64")
                   (ip . "192.0.2.1")))
        (screen (render-dashboard graph '() rows #:width 130 #:height 24
-                                 #:filter "left" #:system system)))
+                                 #:filter "left" #:system system))
+       (mem (cdr (list-ref screen 4)))
+       (disk (cdr (list-ref screen 5)))
+       (load (cdr (list-ref screen 6))))
   (test-assert "header shows builder system and IP"
     (any (lambda (line) (and (string-contains (cdr line) "host - Linux 6.12 x86_64")
                              (string-contains (cdr line) "IP 192.0.2.1")))
          screen))
   (test-assert "filter moves into the derivation header"
     (any (lambda (line) (string-contains (cdr line) "DERIVATION (filter: left)")) screen))
-  (test-assert "CPU, memory and load bars are rendered"
+  (test-assert "CPU, memory, disk and load bars are rendered"
     (every (lambda (label)
              (any (lambda (line) (and (string-prefix? (string-append " " label)
                                                       (cdr line))
                                       (string-contains (cdr line) "[")))
                   screen))
-           '("CPU" "MEM" "LOAD")))
+           '("CPU" "MEM" "DISK" "LOAD")))
+  (test-assert "disk sits immediately below memory and uses used / total"
+    (and (string-prefix? " DISK" disk) (string-contains disk "75.0%")))
+  (test-assert "memory retains available-memory usage semantics"
+    (string-contains mem "62.5%"))
+  (for-each
+   (lambda (label memory-value disk-value load-value)
+     (let ((memory-end (+ (string-contains mem memory-value (string-contains mem label))
+                          (string-length memory-value)))
+           (disk-end (+ (string-contains disk disk-value) (string-length disk-value)))
+           (load-end (+ (string-contains load load-value) (string-length load-value))))
+       (test-equal "capacity numbers align vertically" memory-end disk-end)
+       (test-equal "load numbers align with capacity numbers, not units" memory-end load-end)
+       (test-equal "capacity units follow the numeric column" " GiB"
+         (substring mem memory-end (+ memory-end 4)))
+       (test-equal "load leaves the units column blank" "    "
+         (substring load load-end (+ load-end 4)))))
+   '("total:" "used:" "free:") '("16.0" "10.0" "6.0")
+   '("128.0" "96.0" "32.0") '("1.00" "2.00" "3.00"))
+  (test-assert "load line labels all three intervals"
+    (every (lambda (label) (string-contains load label)) '("1 min:" "5 min:" "15 min:")))
+  (test-equal "title fills the terminal width for a right-aligned clock" 130
+    (string-length (cdar screen)))
+  (test-assert "elapsed label is absent from the header"
+    (not (any (lambda (line) (string-contains (cdr line) "elapsed")) (take screen 8))))
   (test-equal "blank line follows the load bar" '(normal . "")
-    (list-ref screen 6))
+    (list-ref screen 7))
   (test-assert "load line does not show a core count"
     (not (any (lambda (line) (string-contains (cdr line) "cores")) screen)))
   (test-assert "build stats occupy the main content"
@@ -366,6 +398,23 @@
     (not (any (lambda (line) (or (string-contains (cdr line) "Rows ")
                                  (string-contains (cdr line) "Filter:")))
               (take-right screen 1)))))
+(let* ((disk-stats (@@ (guix-progress tui) disk-stats))
+       (fs ((@ (guix build syscalls) statfs) "/gnu/store"))
+       (size ((@ (guix build syscalls) file-system-block-size) fs))
+       (stats (disk-stats)))
+  (test-equal "disk capacity comes from the store's filesystem"
+    (* size ((@ (guix build syscalls) file-system-block-count) fs))
+    (field stats 'total))
+  (test-equal "unavailable store filesystem yields no metric" #f
+    (disk-stats (string-append root "/missing-store")))
+  (test-equal "zero-capacity filesystems yield no metric" #f
+    ((@@ (guix-progress tui) capacity-stats) 0 0)))
+(let* ((screen (render-dashboard graph '() rows #:width 130 #:height 24))
+       (disk (cdr (list-ref screen 5))))
+  (test-assert "unavailable disk metrics display n/a without failing"
+    (and (string-prefix? " DISK" disk)
+         (string-contains disk "n/a]") (string-contains disk "total:")
+         (string-contains disk "free:"))))
 (let ((bars (@@ (guix-progress tui) bar-text))
       (metric-style (@@ (guix-progress tui) metric-style)))
   (test-equal "usage bars keep a fixed width" 44 (string-length (bars 50)))
@@ -443,7 +492,7 @@
          ((@@ (guix-progress tui) active-session-list)
           (list finished) '("finished"))))
   (test-equal "dashboard title counts active sessions and names the current one"
-    " GUIX PROGRESS - 2/2 - fast"
+    " GUIX PROGRESS - 2/2 - fast - 0:00"
     ((@@ (guix-progress tui) dashboard-title) fast (list live fast)))
   (test-equal "session date uses the recorded start time"
     (strftime "%Y-%m-%d %H:%M:%S" (localtime 1200))

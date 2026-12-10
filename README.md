@@ -134,12 +134,20 @@ terminals use reverse video for selection. `ESCDELAY` can override the default
 ### Dashboard layout
 
 The first header line identifies the active session as
-`GUIX PROGRESS - 1/3 - session_id`, with the current position out of all
-viewer-active sessions. The command being recorded follows on the second line
-and wraps to the terminal width. Below the blank separator, CPU, memory, and a
-15-minute load bar (normalised by CPU count, like Glances) are shown with the
-host system details and IP on the CPU line and the elapsed time plus clock on
-the load line. The result is shown under the stage in the statistics column.
+`GUIX PROGRESS - 1/3 - session_id - 0:20`, with the current position out of all
+viewer-active sessions and the elapsed duration after the session ID. The current
+clock is right-aligned on that line. The command being recorded follows on the
+second line and wraps to the terminal width. Below the blank separator are CPU,
+MEM, DISK, and LOAD bars. DISK measures used space divided by the total size of
+the filesystem containing `/gnu/store`, including when the store is on a separate
+mount. LOAD uses the 15-minute average normalised by CPU count, like Glances.
+
+Host system details and IP appear beside CPU. MEM and DISK show total, used, and
+free capacity in binary units; memory's free value is available memory, including
+reclaimable caches. LOAD shows the 1-, 5-, and 15-minute averages. Numeric values
+are aligned vertically, with separate unit columns. Unavailable metrics show
+`n/a`, and narrow terminals clip the extra statistics to fit. The result is shown
+under the stage in the statistics column.
 
 Build and substitution totals occupy a dedicated left column beside the
 derivation table. The table takes the remaining width; on terminals narrower
@@ -251,7 +259,7 @@ automatically instrumented. The adapter uses some private Guix helpers and has
 been tested against **Guix 1.5.0, revision
 `2bc642182e5e7914c1ea4deb696b8e3566b12b3f`**, with Guile 3.0 on Linux.
 
-## Tests
+## Local development and tests
 
 The development manifest supplies Guile-Ncurses and the Python `pyte` terminal
 emulator used by the PTY tests:
@@ -263,9 +271,19 @@ guix shell -m manifest.scm
 Inside that environment:
 
 ```sh
-# Run the checkout's viewer, even if a channel version is installed.
-guix repl -L modules examples/viewer.scm
+# Run guix progress from this checkout, even if a channel version is installed.
+./pre-inst-env guix progress
+./pre-inst-env guix progress --once
+./pre-inst-env guix progress -- build hello
+```
 
+`pre-inst-env` loads the checkout's sources after Guix initializes its channel
+paths, overriding installed and cached versions of the extension. Setting only
+`GUILE_LOAD_PATH` or `GUILE_LOAD_COMPILED_PATH` is insufficient because Guix
+prepends installed channel paths at startup. Run the launcher again after source
+edits; no compilation step or `guix pull` is required.
+
+```sh
 make check        # Compile channel modules, checking unbound-variable warnings.
 make unit         # Session, event, tree, rendering and handoff tests.
 make integration  # Actual daemon builds and pseudo-terminal interaction.

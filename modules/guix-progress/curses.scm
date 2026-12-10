@@ -37,7 +37,7 @@
 
 (define (fit-cells text width)
   ;; ncurses uses cell widths, not Scheme string lengths. Keep wide characters
-  ;; and combining marks intact, without ever touching the bottom-right cell.
+  ;; and combining marks intact.
   (let loop ((chars (string->list text)) (left (max 0 width)) (result '()))
     (if (null? chars)
         (string-append (list->string (reverse result)) (make-string left #\space))
@@ -83,7 +83,9 @@
     (for-each
      (lambda (line row)
        (let* ((style (car line)) (text (cdr line))
-              (line-width (max 0 (- width 1))))
+              ;; Only the bottom-right cell must remain untouched.  In
+              ;; particular, let the header clock reach the rightmost column.
+              (line-width (max 0 (- width (if (= row (- height 1)) 1 0)))))
          (if (pair? style)
              (let* ((base (style-attributes (car style) colors?))
                     (text (fit-cells text line-width)))

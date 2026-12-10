@@ -412,12 +412,12 @@ class Integration(unittest.TestCase):
             first = self.run_guix("progress", "--once", env=env).stdout
             time.sleep(1.1)
             second = self.run_guix("progress", "--once", env=env).stdout
-            # Host load/clock summaries change; session and derivation durations must not.
+            # Host metrics and clock change; session and derivation durations must not.
             stable = lambda text: [
-                re.search(r"elapsed \d+:\d\d", line).group(0)
-                if "elapsed" in line else line
+                re.search(r" - \d+:\d\d", line).group(0)
+                if "GUIX PROGRESS" in line else line
                 for line in text.splitlines()
-                if "elapsed" in line or "cancelled" in line]
+                if "GUIX PROGRESS" in line or "cancelled" in line]
             self.assertEqual(stable(first), stable(second))
 
     def test_10_inherited_session_does_not_overwrite_its_parent(self):
@@ -475,7 +475,7 @@ class Integration(unittest.TestCase):
         os.write(master, b"\x1bOA")
         self.read_frame(viewer, master, selected("job-000"))
         os.write(master, b"\x1b[6~")
-        self.read_frame(viewer, master, selected("job-015"))
+        self.read_frame(viewer, master, selected("job-014"))
         os.write(master, b"\x1b[5~")
         self.read_frame(viewer, master, selected("job-000"))
         os.write(master, b"/job-020\x7f1\r\x1bOB")
@@ -733,11 +733,56 @@ class Integration(unittest.TestCase):
             lines = self.read_frame(viewer, master, lambda lines: any("COMMAND LOG" in s for s in lines))
             self.assertEqual(len(lines), 14)
             self.assertTrue(lines[0].startswith(" GUIX PROGRESS"))
-            self.assertIn("elapsed 0:20", "\n".join(lines))
+            self.assertIn("empty-command-log - 0:20", lines[0])
             self.assertIn("No command output available yet.", lines[-1])
             self.assertNotIn("q Quit", "\n".join(lines))
             self.assertNotIn("SELECTED DERIVATION", "\n".join(lines))
             self.assertNotIn("log-09", "\n".join(lines))
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+
+    def test_32_header_metrics_align_and_clock_reaches_right_edge(self):
+        env = self.recording_env("header-metrics", {"job": []})
+        viewer, master, slave, original = self.open_tui(
+            env=env, command=("progress", "--session=header-metrics"))
+        for columns in (130, 100, 160):
+            if columns != 130:
+                self.resize_tui(viewer, master, slave, columns, 30)
+            lines = self.read_frame(
+                viewer, master,
+                lambda lines: re.search(r"\d\d:\d\d:\d\d$", lines[0]) is not None)
+            self.assertEqual(len(lines[0]), columns)
+            self.assertIn("header-metrics - 0:20", lines[0])
+            self.assertNotIn("elapsed", "\n".join(lines[:8]))
+            self.assertTrue(lines[4].startswith(" MEM"))
+            self.assertTrue(lines[5].startswith(" DISK"))
+            self.assertTrue(lines[6].startswith(" LOAD"))
+            if columns >= 130:
+                ends = []
+                for line in lines[4:7]:
+                    values = list(re.finditer(
+                        r"(?:total|used|free|1 min|5 min|15 min):\s+([\d.]+)", line))
+                    self.assertEqual(len(values), 3, line)
+                    ends.append([value.end(1) for value in values])
+                self.assertEqual(ends[0], ends[1])
+                self.assertEqual(ends[0], ends[2])
+        os.write(master, b"q")
+        self.wait_tui(viewer, master)
+
+    def test_33_local_launcher_overrides_installed_channels_without_test_hooks(self):
+        recorded = self.recording_env("local-launcher", {"job": []})
+        env = os.environ | {
+            "GUIX_PROGRESS_STATE_DIRECTORY": recorded["GUIX_PROGRESS_STATE_DIRECTORY"],
+            "TERM": "xterm-256color",
+        }
+        viewer, master, slave, original = self.open_tui(
+            env=env, guix=str(ROOT / "pre-inst-env"),
+            command=("guix", "progress", "--session=local-launcher"))
+        lines = self.read_frame(viewer, master)
+        self.assertIn("local-launcher - 0:20", lines[0])
+        self.assertTrue(lines[5].startswith(" DISK"))
+        self.assertIn("total:", lines[5])
+        self.assertRegex(lines[0], r"\d\d:\d\d:\d\d$")
         os.write(master, b"q")
         self.wait_tui(viewer, master)
 
